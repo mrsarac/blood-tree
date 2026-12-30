@@ -1,0 +1,4 @@
+/blood.git/
+*.mp4
+__pycache__/
+.DS_Store

@@ -1,0 +1,2146 @@
+/// Blood Tree. A git history grows into a tree in twenty seconds.
+///
+/// One strand of light per file runs from the ground to its leaf. Strands share wood while their
+/// paths share folders, so trunk, limbs and twigs get their thickness from file counts. The disc
+/// has one ring per day and one mark per commit, at its hour. A change is a light that leaves its
+/// commit's mark, crosses the disc and climbs the strand of the file it changed.
+///
+/// Everything that moves is read from `history.txt`, written by `history.py` (the format is in its
+/// header). The film looks for `history.txt` and `fonts/` in a `blood-tree` folder beside the engine
+/// checkout. For any other place pass `--set history=/path/to/history.txt --set fonts=/path/to/fonts`.
+namespace bloodshot.blood_tree
+
+/// Where the history file and the fonts are, seen from the engine checkout.
+priv const HOME: str = "../blood-tree"
+
+// ── Film time, in seconds ──────────────────────────────────────────────────────────────────────
+
+priv const LENGTH_MS: u64 = 20_000
+/// The first midnight of the history.
+priv const QUIET_FROM: f32 = 0.10
+/// The commit that brings the most files is born here and the clock stops for it.
+priv const BURST_AT: f32 = 3.0
+/// The clock runs again, slowly at first.
+priv const STREAM_FROM: f32 = 6.35
+/// The last commit is born.
+priv const STREAM_TO: f32 = 16.2
+/// A light needs this long from its mark to the roots.
+priv const CROSS_S: f32 = 0.42
+/// And then climbs this many units of wood per second. Before the burst it takes its time.
+priv const CLIMB: f32 = 5.2
+priv const CLIMB_EARLY: f32 = 2.9
+/// The burst grows from the ground to its last leaf in this time.
+priv const SURGE_S: f32 = 2.75
+/// Its strands do not all start at once.
+priv const SURGE_SPREAD: f32 = 0.30
+priv const CLOCK_HZ: f32 = 240.0
+/// The size of the tree when it has a handful of files. It is 1 when it has the most.
+priv const SPROUT: f32 = 0.17
+
+// ── Small tools ────────────────────────────────────────────────────────────────────────────────
+
+priv const TAU: f32 = 6.2831853
+
+priv fn vec(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn soft(from: f32, to: f32, x: f32) -> f32 {
+    let u = ui.clamp01((x - from) / (to - from))
+    u * u * (3.0 - 2.0 * u)
+}
+
+@overflow(wrap)
+priv fn stir(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+/// A fixed number in 0..1 for `seed`: shape may vary, but never between two runs.
+priv fn chance(seed: u64) -> f32 { (stir(seed) >> 40).to_f32() / 16777216.0 }
+
+@overflow(wrap)
+priv fn hash_bytes(b: [u8], seed: u64) -> u64 {
+    let h = seed ^ 0xcbf29ce484222325u64
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001b3u64 }
+    stir(h)
+}
+
+/// Two directions square to `axis` and to each other.
+priv fn across(axis: bloodshot.V3) -> (bloodshot.V3, bloodshot.V3) {
+    let other = if axis.y.abs() < 0.9 { vec(0.0, 1.0, 0.0) } else { vec(1.0, 0.0, 0.0) }
+    let a = other.cross(axis).unit()
+    (a, axis.cross(a).unit())
+}
+
+priv fn ascending(a: f32, b: f32) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// How many of the sorted `times` are not after `t`.
+priv fn passed(times: Vec<f32>, t: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = times.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if times[mid] <= t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// ── The history ────────────────────────────────────────────────────────────────────────────────
+
+priv struct Folder {
+    parent: u64
+    name: str
+    seed: u64
+    /// Files that ever lived in this folder or below it.
+    weight: u64 = 0
+    kids: Vec<u64> = []
+    files: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct FilePath { folder: u64, seed: u64 }
+
+@derive(Copy, Eq)
+priv enum Kind { Add, Edit, Remove }
+
+@derive(Copy)
+priv struct Change { path: u64, kind: Kind }
+
+@derive(Copy)
+priv struct Commit { at: f64, first: u64, count: u64, added: u64 }
+
+priv struct Release { at: f64, name: str }
+
+priv struct History {
+    repo: str = ""
+    commits: u64 = 0
+    authors: u64 = 0
+    files: u64 = 0
+    folders: u64 = 0
+    /// Folder 0 is the root of the repository.
+    tree: Vec<Folder> = []
+    paths: Vec<FilePath> = []
+    releases: Vec<Release> = []
+    log: Vec<Commit> = []
+    changes: Vec<Change> = []
+}
+
+priv fn read_number(b: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+        n = n * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    n
+}
+
+priv fn read_word(b: [u8], mut at: u64, stop: u8) -> str {
+    let from = at
+    while at < b.len() && b[at] != stop && b[at] != '\n' { at += 1 }
+    std.text.from_utf8_lossy(b[from..at])
+}
+
+priv fn parse_history(b: [u8]) -> History fails { bloodshot.Error } {
+    let h = History {}
+    h.tree.push(Folder { parent: 0, name: "", seed: 1 })
+    let at: u64 = 0
+    while at < b.len() {
+        let word = read_word(b, mut at, ' ')
+        at += 1
+        if word == "commit" {
+            let c = Commit { at: read_number(b, mut at).to_f64(), first: h.changes.len(), count: 0, added: 0 }
+            while at < b.len() && b[at] == ' ' {
+                at += 1
+                let mark = b[at]
+                if mark == '+' || mark == '-' { at += 1 }
+                let path = read_number(b, mut at)
+                let run: u64 = 1
+                if at < b.len() && b[at] == ':' {
+                    at += 1
+                    run = read_number(b, mut at)
+                }
+                let kind = if mark == '+' { Kind.Add } else if mark == '-' { Kind.Remove } else { Kind.Edit }
+                for k in 0..run { h.changes.push(Change { path: path + k, kind }) }
+                if mark == '+' { c.added += run }
+            }
+            c.count = h.changes.len() - c.first
+            h.log.push(c)
+        } else if word == "path" {
+            let folder = read_number(b, mut at)
+            at += 1
+            let from = at
+            while at < b.len() && b[at] != '\n' { at += 1 }
+            let n = h.paths.len()
+            h.paths.push(FilePath { folder, seed: hash_bytes(b[from..at], h.tree[folder].seed) })
+            h.tree[folder].files.push(n)
+            let up = folder
+            while up != 0 {
+                h.tree[up].weight += 1
+                up = h.tree[up].parent
+            }
+            h.tree[0].weight += 1
+        } else if word == "folder" {
+            let parent = read_number(b, mut at)
+            at += 1
+            let from = at
+            let name = read_word(b, mut at, '\n')
+            let n = h.tree.len()
+            h.tree.push(Folder { parent, name, seed: hash_bytes(b[from..at], h.tree[parent].seed) })
+            h.tree[parent].kids.push(n)
+        } else if word == "release" {
+            let when = read_number(b, mut at).to_f64()
+            at += 1
+            h.releases.push(Release { at: when, name: read_word(b, mut at, '\n') })
+        } else if word == "repo" {
+            h.repo = read_word(b, mut at, '\n')
+        } else if word == "totals" {
+            h.commits = read_number(b, mut at)
+            at += 1
+            h.authors = read_number(b, mut at)
+            at += 1
+            h.files = read_number(b, mut at)
+            at += 1
+            h.folders = read_number(b, mut at)
+            at += 1
+            let _ = read_number(b, mut at)
+        } else {
+            let _ = read_word(b, mut at, '\n')
+        }
+        at += 1
+    }
+    if h.log.len() < 2 || h.paths.len() == 0 || h.log.len() != h.commits {
+        fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "the history file is empty or cut short")
+    }
+    h
+}
+
+// ── Film time from real time ───────────────────────────────────────────────────────────────────
+
+/// Days since the first midnight for every 1/240 s of film. It never runs backwards.
+priv struct Clock {
+    midnight: f64
+    days: Vec<f64> = []
+}
+
+priv fn Clock.of(c: Clock, at: f64) -> f64 { (at - c.midnight) / 86400.0 }
+
+priv fn ticks() -> u64 { (LENGTH_MS.to_f32() / 1000.0 * CLOCK_HZ).to_u64() + 1 }
+
+priv fn pace(t: f32) -> f32 {
+    (0.09 + 0.91 * soft(STREAM_FROM, STREAM_FROM + 1.7, t)) * (1.0 - 0.6 * soft(STREAM_TO - 1.1, STREAM_TO, t))
+}
+
+priv fn Clock.run(h: History, burst: u64) -> Clock {
+    let c = Clock { midnight: std.f64.floor(h.log[0].at / 86400.0) * 86400.0 }
+    let still = c.of(h.log[burst].at)
+    let last = c.of(h.log[h.log.len() - 1].at)
+    // Before the burst a day with a commit gets four times the film time of an empty one.
+    let whole = still.to_u64()
+    let knots: Vec<f64> = [0.0]
+    for d in 0..(whole + 1) {
+        let busy = false
+        for i in 0..burst { if c.of(h.log[i].at).to_u64() == d { busy = true } }
+        let span = if d == whole { still - whole.to_f64() } else { 1.0 }
+        let weight = if busy { 4.0 } else { 1.0 }
+        knots.push(knots[d] + span * weight)
+    }
+    let total: f64 = 0.0
+    for k in 0..ticks() {
+        let t = k.to_f32() / CLOCK_HZ
+        if t > STREAM_FROM && t <= STREAM_TO { total += pace(t).to_f64() }
+    }
+    let sum: f64 = 0.0
+    let d: u64 = 0
+    for k in 0..ticks() {
+        let t = k.to_f32() / CLOCK_HZ
+        let day: f64 = 0.0
+        if t <= QUIET_FROM {
+            day = 0.0
+        } else if t < BURST_AT {
+            let x = ((t - QUIET_FROM) / (BURST_AT - QUIET_FROM)).to_f64() * knots[whole + 1]
+            while d < whole && knots[d + 1] <= x { d += 1 }
+            let span = if d == whole { still - whole.to_f64() } else { 1.0 }
+            let room = knots[d + 1] - knots[d]
+            day = d.to_f64() + if room > 0.0 { (x - knots[d]) / room * span } else { 0.0 }
+        } else if t <= STREAM_FROM {
+            day = still
+        } else if t <= STREAM_TO {
+            sum += pace(t).to_f64()
+            day = still + (last - still) * sum / total
+        } else {
+            day = last
+        }
+        c.days.push(day)
+    }
+    c
+}
+
+/// Days since the first midnight at film time `t`.
+priv fn Clock.day(c: Clock, t: f32) -> f64 {
+    let x = std.num.clamp<f32>(t * CLOCK_HZ, 0.0, (c.days.len() - 1).to_f32())
+    let i = std.num.min<u64>(x.to_u64(), c.days.len() - 2)
+    let f = (x - i.to_f32()).to_f64()
+    c.days[i] + (c.days[i + 1] - c.days[i]) * f
+}
+
+/// The film time at which the clock first reaches `day`.
+priv fn Clock.film(c: Clock, day: f64) -> f32 {
+    let lo: u64 = 0
+    let hi = c.days.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.days[mid] < day { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0.0 }
+    let a = c.days[lo - 1]
+    let b = c.days[lo]
+    let f = if b > a { std.f64.min(1.0, (day - a) / (b - a)) } else { 1.0 }
+    ((lo - 1).to_f64() + f).to_f32() / CLOCK_HZ
+}
+
+// ── The wood ───────────────────────────────────────────────────────────────────────────────────
+
+priv const TRUNK_TOP: f32 = 1.72
+priv const GRAIN: f32 = 0.045
+
+/// Azimuth and elevation in degrees of the seven largest limbs, from the middle of the crown and
+/// seen from the last camera: 0 is right, 90 is away from it, 180 is left. Smaller limbs fill the
+/// gaps.
+priv const SPREAD: [(f32, f32); 7] = [
+    (8.0, 20.0), (172.0, 22.0), (80.0, 78.0), (-22.0, -34.0), (204.0, -36.0), (50.0, -4.0), (132.0, -6.0)
+]
+/// The crown is a dome: its middle and its half width, height above, height below and depth.
+priv const DOME_Y: f32 = 2.20
+priv const DOME: [f32; 4] = [2.50, 1.50, 1.00, 1.80]
+/// Where each limb leaves the trunk, by rank.
+priv const FORKS: [f32; 12] = [1.32, 1.42, 1.70, 1.12, 1.04, 1.50, 1.56, 0.96, 1.62, 1.00, 1.66, 1.22]
+
+@derive(Copy)
+priv struct Ball { at: bloodshot.V3, r: f32 }
+
+priv struct Plant {
+    at: Vec<bloodshot.V3> = []
+    dir: Vec<bloodshot.V3> = []
+    up: Vec<u64> = []
+    way: Vec<f32> = []
+    /// Strands that run through this piece of wood.
+    load: Vec<f32> = []
+    /// Per path: the node that carries its leaf.
+    leaf: Vec<u64> = []
+    /// Per folder: middle and radius of its foliage, then the same for its own files.
+    centre: Vec<bloodshot.V3> = []
+    reach: Vec<f32> = []
+    hub: Vec<bloodshot.V3> = []
+    hub_reach: Vec<f32> = []
+    /// Top-level folders by size, the largest first.
+    limbs: Vec<u64> = []
+    /// The balls of foliage in the crown, each with its top-level folder.
+    tufts: Vec<(u64, Ball)> = []
+}
+
+/// Push overlapping balls apart inside a shell of radius `shell` around the origin.
+priv fn settle(mut balls: Vec<Ball>, shell: f32, rounds: u64) {
+    let n = balls.len()
+    for _round in 0..rounds {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let a = balls[i]
+                let b = balls[j]
+                let d = b.at.sub(a.at)
+                let len = d.length()
+                let gap = a.r + b.r
+                if len >= gap { continue }
+                let push = if len > 0.0001 { d.mul((gap - len) / len) } else { vec(0.0, gap * 0.1, 0.0) }
+                let wa = b.r * b.r / (a.r * a.r + b.r * b.r)
+                balls[i].at = a.at.sub(push.mul(wa * 0.6))
+                balls[j].at = b.at.add(push.mul((1.0 - wa) * 0.6))
+            }
+        }
+        for i in 0..n {
+            let len = balls[i].at.length()
+            let room = std.f32.max(shell - balls[i].r, 0.0)
+            if len > room && len > 0.0001 { balls[i].at = balls[i].at.mul(room / len) }
+        }
+    }
+}
+
+/// Give every folder below `f` its own place inside the foliage of `f`.
+priv fn arrange(mut p: Plant, h: History, f: u64) {
+    let own = h.tree[f].files.len()
+    let kids = h.tree[f].kids.len()
+    let parts = if own > 0 { kids + 1 } else { kids }
+    if parts == 0 { return }
+    let shell = p.reach[f]
+    let who: Vec<u64> = []
+    let size: Vec<f32> = []
+    for k in 0..kids {
+        who.push(h.tree[f].kids[k])
+        size.push(h.tree[h.tree[f].kids[k]].weight.to_f32())
+    }
+    if own > 0 {
+        who.push(f)
+        size.push(own.to_f32())
+    }
+    let volume: f32 = 0.0
+    for s in size { volume += std.f32.pow(s, 1.26) }
+    let scale = shell * std.f32.pow(0.42 / volume, 1.0 / 3.0)
+    let balls: Vec<Ball> = []
+    for i in 0..parts {
+        let r = if parts == 1 { shell * 0.93 } else { std.f32.min(scale * std.f32.pow(size[i], 0.42), shell * 0.78) }
+        let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / parts.to_f32()
+        let turn = 2.3999632 * i.to_f32() + TAU * chance(h.tree[f].seed)
+        let ring = std.f32.sqrt(1.0 - y * y)
+        let away = if parts == 1 { 0.0 } else { shell * 0.55 }
+        balls.push(Ball { at: vec(ring * std.f32.cos(turn), y, ring * std.f32.sin(turn)).mul(away), r })
+    }
+    settle(mut balls, shell, 70)
+    for i in 0..parts {
+        let at = p.centre[f].add(balls[i].at)
+        if who[i] == f {
+            p.hub[f] = at
+            p.hub_reach[f] = balls[i].r
+        } else {
+            p.centre[who[i]] = at
+            p.reach[who[i]] = balls[i].r
+            arrange(mut p, h, who[i])
+        }
+    }
+}
+
+priv fn Plant.add(mut p: Plant, up: u64, at: bloodshot.V3) -> u64 {
+    let n = p.at.len()
+    let step = at.sub(p.at[up])
+    let way = p.way[up] + step.length()
+    p.at.push(at)
+    p.dir.push(step.unit())
+    p.up.push(up)
+    p.way.push(way)
+    p.load.push(0.0)
+    n
+}
+
+/// Wood from node `from` to `to`. It leaves along `out` and arrives along `into`.
+priv fn Plant.bend(
+    mut p: Plant, from: u64, out: bloodshot.V3, to: bloodshot.V3, into: bloodshot.V3, mut track: Vec<u64>,
+) -> u64 {
+    let a = p.at[from]
+    let len = to.sub(a).length()
+    let steps = (len / GRAIN).to_u64() + 1
+    let last = from
+    for i in 1..(steps + 1) {
+        let u = i.to_f32() / steps.to_f32()
+        let u2 = u * u
+        let u3 = u2 * u
+        let q = a.mul(2.0 * u3 - 3.0 * u2 + 1.0)
+            .add(out.mul(len * (u3 - 2.0 * u2 + u)))
+            .add(to.mul(3.0 * u2 - 2.0 * u3))
+            .add(into.mul(len * (u3 - u2)))
+        last = p.add(last, q)
+        track.push(last)
+    }
+    last
+}
+
+/// The best place on `track` to branch off toward `to`: near, early on the way and without a
+/// sharp turn back.
+priv fn Plant.fork(p: Plant, track: Vec<u64>, to: bloodshot.V3, detour: f32) -> u64 {
+    let best = track[0]
+    let least: f32 = 1.0e9
+    for i in 0..track.len() {
+        let n = track[i]
+        let gap = to.sub(p.at[n])
+        let turn = 1.0 - gap.unit().dot(p.dir[n])
+        let cost = gap.length() * (1.0 + 0.55 * turn) + detour * p.way[n]
+        if cost < least {
+            least = cost
+            best = n
+        }
+    }
+    best
+}
+
+/// The wood that leads into a folder may carry its first branches.
+priv fn Plant.approach(p: Plant, entry: u64, length: f32) -> Vec<u64> {
+    let track: Vec<u64> = [entry]
+    let n = p.up[entry]
+    while n != 0 && p.way[entry] - p.way[n] < length && p.at[n].y > TRUNK_TOP * 0.5 {
+        track.push(n)
+        n = p.up[n]
+    }
+    track
+}
+
+priv fn Plant.branch(mut p: Plant, to: bloodshot.V3, aim: bloodshot.V3, detour: f32, mut track: Vec<u64>) -> u64 {
+    let q = p.fork(track, to, detour)
+    let straight = to.sub(p.at[q]).unit()
+    let out = p.dir[q].mul(0.55).add(straight.mul(0.65)).unit()
+    let into = straight.mul(0.6).add(aim.sub(p.at[q]).unit().mul(0.4)).unit()
+    p.bend(q, out, to, into, mut track)
+}
+
+/// Twigs for the files that sit directly in folder `f`.
+priv fn leaves(mut p: Plant, h: History, f: u64, entry: u64) {
+    let c = p.hub[f]
+    let r = p.hub_reach[f]
+    let axis = c.sub(p.at[entry]).add(p.dir[entry].mul(r * 0.3)).unit()
+    let (a, b) = across(axis)
+    let n = h.tree[f].files.len()
+    let track = p.approach(entry, r * 0.5)
+    // A folder with hundreds of files fills its ball instead of crowding its surface.
+    let inner = 0.62 - 0.34 * soft(60.0, 400.0, n.to_f32())
+    for i in 0..n {
+        let path = h.tree[f].files[i]
+        let seed = h.paths[path].seed
+        let u = if n > 1 { i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        let rise = 1.0 - 1.42 * u
+        let ring = std.f32.sqrt(std.f32.max(0.0, 1.0 - rise * rise))
+        let turn = 2.3999632 * i.to_f32()
+        let out = axis.mul(rise).add(a.mul(ring * std.f32.cos(turn))).add(b.mul(ring * std.f32.sin(turn)))
+        let to = c.add(out.mul(r * (inner + (1.0 - inner) * std.f32.sqrt(chance(seed)))))
+        p.leaf[path] = p.branch(to, to.add(out), 0.30, mut track)
+    }
+}
+
+/// Branches for folder `f`, whose wood starts at node `entry`: the heaviest parts first, so they
+/// keep the main line and the lighter ones leave it.
+priv fn grow(mut p: Plant, h: History, f: u64, entry: u64) {
+    let order: Vec<(u64, u64)> = []
+    for k in 0..h.tree[f].kids.len() {
+        let kid = h.tree[f].kids[k]
+        order.push((h.tree[kid].weight, kid))
+    }
+    let own = h.tree[f].files.len()
+    if own > 0 { order.push((own, f)) }
+    order.sort_by { x, y => y.0.cmp(x.0) }
+    let track = p.approach(entry, p.reach[f] * 0.8)
+    let starts: Vec<(u64, u64)> = []
+    for i in 0..order.len() {
+        let kid = order[i].1
+        let c = if kid == f { p.hub[f] } else { p.centre[kid] }
+        let r = if kid == f { p.hub_reach[f] } else { p.reach[kid] }
+        let inward = p.at[entry].sub(c)
+        let to = c.add(inward.unit().mul(std.f32.min(r * 0.6, inward.length() * 0.9)))
+        starts.push((kid, p.branch(to, c, 0.22, mut track)))
+    }
+    for i in 0..starts.len() {
+        let (kid, at) = starts[i]
+        if kid == f { leaves(mut p, h, f, at) } else { grow(mut p, h, kid, at) }
+    }
+}
+
+/// Hold a ball inside the dome of the crown. Toward the last camera the dome opens, so the trunk
+/// stays in sight.
+priv fn shelter(b: Ball) -> bloodshot.V3 {
+    let v = vec(b.at.x, b.at.y - DOME_Y - 0.16 * std.f32.max(b.at.z, 0.0), b.at.z)
+    let tall = if v.y > 0.0 { DOME[1] } else { DOME[2] }
+    let q = vec(v.x / DOME[0], v.y / tall, v.z / DOME[3]).length()
+    let room = 1.0 - b.r / 1.9
+    if q <= room { return b.at }
+    let k = room / q
+    vec(v.x * k, b.at.y - v.y * (1.0 - k), v.z * k)
+}
+
+/// The crown: a ball of foliage for every second-level folder. The balls of one limb gather on its
+/// side, and every ball pushes its neighbours until all of them fit.
+priv fn crown(mut p: Plant, h: History, order: Vec<(u64, u64)>) {
+    let volume: f32 = 0.0
+    for i in 0..order.len() { volume += std.f32.pow(order[i].0.to_f32(), 1.2) }
+    let scale = std.f32.pow(4.8 / volume, 1.0 / 3.0)
+    let balls: Vec<Ball> = []
+    let home: Vec<bloodshot.V3> = []
+    // Per ball: its limb, its folder, its files and whether it holds the folder's own files.
+    let who: Vec<(u64, u64, u64, bool)> = []
+    let total: f32 = 0.0
+    for i in 0..order.len() {
+        let f = order[i].1
+        let kids = if f == 0 { 0 } else { h.tree[f].kids.len() }
+        let own = h.tree[f].files.len()
+        let r = scale * std.f32.pow(order[i].0.to_f32(), 0.40)
+        let (az, el) = if i < 7 { SPREAD[i] } else { (137.5 * i.to_f32(), 34.0 * chance(i) - 28.0) }
+        let a = az * 0.017453293
+        let e = el * 0.017453293
+        let tall = if el > 0.0 { DOME[1] } else { DOME[2] }
+        let far: f32 = if i < 2 { 0.40 } else if i == 2 { 0.46 } else { 0.50 }
+        let at = vec(
+            far * DOME[0] * std.f32.cos(a) * std.f32.cos(e), DOME_Y + far * tall * std.f32.sin(e),
+            0.0 - far * DOME[3] * std.f32.sin(a) * std.f32.cos(e),
+        )
+        let parts = if own > 0 { kids + 1 } else { kids }
+        for k in 0..parts {
+            let folder = if k < kids { h.tree[f].kids[k] } else { f }
+            let n = if k < kids { h.tree[folder].weight } else { own }
+            let y = 1.0 - 2.0 * (k.to_f32() + 0.5) / parts.to_f32()
+            let turn = 2.3999632 * k.to_f32() + TAU * chance(h.tree[f].seed)
+            let ring = std.f32.sqrt(1.0 - y * y)
+            let away = if parts == 1 { 0.0 } else { r * 0.7 * std.f32.sqrt(chance(h.tree[folder].seed ^ 5)) }
+            home.push(at)
+            balls.push(Ball { at: at.add(vec(ring * std.f32.cos(turn), y, ring * std.f32.sin(turn)).mul(away)), r: 0.0 })
+            who.push((f, folder, n, k >= kids))
+            total += std.f32.pow(n.to_f32(), 1.26)
+        }
+    }
+    let unit = std.f32.pow(2.5 / total, 1.0 / 3.0)
+    for i in 0..balls.len() { balls[i].r = std.f32.min(unit * std.f32.pow(who[i].2.to_f32(), 0.42), 0.66) }
+    for round in 0..260 {
+        let pull = if round < 160 { 0.022 } else { 0.006 }
+        for i in 0..balls.len() { balls[i].at = balls[i].at.lerp(home[i], pull) }
+        settle(mut balls, 100.0, 1)
+        for i in 0..balls.len() { balls[i].at = shelter(balls[i]) }
+    }
+    let mass: Vec<f32> = Vec.filled(h.tree.len(), 0.0)
+    for i in 0..balls.len() {
+        let (f, folder, n, own) = who[i]
+        if own {
+            p.hub[f] = balls[i].at
+            p.hub_reach[f] = balls[i].r
+        } else {
+            p.centre[folder] = balls[i].at
+            p.reach[folder] = balls[i].r
+            arrange(mut p, h, folder)
+        }
+        if f == 0 { continue }
+        p.tufts.push((f, balls[i]))
+        p.centre[f] = p.centre[f].add(balls[i].at.mul(n.to_f32()))
+        mass[f] += n.to_f32()
+    }
+    for i in 0..order.len() {
+        let f = order[i].1
+        if f != 0 { p.centre[f] = p.centre[f].mul(1.0 / mass[f]) }
+    }
+    for i in 0..balls.len() {
+        let (f, _folder, n, _own) = who[i]
+        if f != 0 { p.reach[f] += (balls[i].at.distance(p.centre[f]) + balls[i].r) * n.to_f32() / mass[f] }
+    }
+}
+
+priv fn plant(h: History) -> Plant {
+    let p = Plant {}
+    let zero = vec(0.0, 0.0, 0.0)
+    p.leaf = Vec.filled(h.paths.len(), 0)
+    p.centre = Vec.filled(h.tree.len(), zero)
+    p.reach = Vec.filled(h.tree.len(), 0.0)
+    p.hub = Vec.filled(h.tree.len(), zero)
+    p.hub_reach = Vec.filled(h.tree.len(), 0.0)
+    let order: Vec<(u64, u64)> = []
+    for k in 0..h.tree[0].kids.len() {
+        let kid = h.tree[0].kids[k]
+        order.push((h.tree[kid].weight, kid))
+    }
+    let own = h.tree[0].files.len()
+    if own > 0 { order.push((own, 0)) }
+    order.sort_by { x, y => y.0.cmp(x.0) }
+    for i in 0..order.len() { if order[i].1 != 0 { p.limbs.push(order[i].1) } }
+    crown(mut p, h, order)
+
+    // The trunk, then one limb per top-level folder.
+    p.at.push(zero)
+    p.dir.push(vec(0.0, 1.0, 0.0))
+    p.up.push(0)
+    p.way.push(0.0)
+    p.load.push(0.0)
+    let trunk: Vec<u64> = [0]
+    let rings = (TRUNK_TOP / GRAIN).to_u64()
+    for i in 1..(rings + 1) {
+        let y = TRUNK_TOP * i.to_f32() / rings.to_f32()
+        let lean = vec(0.045 * std.f32.sin(2.3 * y), y, 0.035 * std.f32.sin(1.7 * y + 0.8) - 0.025)
+        trunk.push(p.add(trunk[i - 1], lean))
+    }
+    for i in 0..order.len() {
+        let f = order[i].1
+        let from = trunk[std.num.min<u64>(rings, (FORKS[i % 12] / TRUNK_TOP * rings.to_f32()).to_u64())]
+        let c = if f == 0 { p.hub[0] } else { p.centre[f] }
+        let gap = c.sub(p.at[from])
+        let to = c.sub(gap.unit().mul(std.f32.min(gap.length() * 0.7, 0.62 * if f == 0 { p.hub_reach[0] } else { p.reach[f] })))
+        let flat = vec(gap.x, 0.0, gap.z).unit()
+        let out = flat.mul(0.62).add(vec(0.0, 0.85, 0.0)).unit()
+        let limb: Vec<u64> = []
+        let end = p.bend(from, out, to, gap.unit(), mut limb)
+        if f == 0 { leaves(mut p, h, 0, end) } else { grow(mut p, h, f, end) }
+    }
+    for path in 0..h.paths.len() {
+        let n = p.leaf[path]
+        while n != 0 {
+            p.load[n] += 1.0
+            n = p.up[n]
+        }
+        p.load[0] += 1.0
+    }
+    p
+}
+
+// ── One strand per file ────────────────────────────────────────────────────────────────────────
+
+/// Points kept per strand, evenly spaced along its length. The kernel reads the same number.
+priv const POINTS: u64 = 64
+priv const THICK: f32 = 0.00180
+priv const ROOT_Y: f32 = 0.30
+
+/// Append `POINTS` rows of x, y, z and load to `out` and return the strand's length.
+priv fn strand(p: Plant, h: History, path: u64, mut out: Vec<f32>) -> f32 {
+    let chain: Vec<bloodshot.V3> = []
+    let load: Vec<f32> = []
+    let n = p.leaf[path]
+    let leaf = p.at[n]
+    while n != 0 && !(p.at[n].y < ROOT_Y && p.up[n] < 12) {
+        chain.push(p.at[n])
+        load.push(p.load[n])
+        n = p.up[n]
+    }
+    chain.reverse()
+    load.reverse()
+    let m = chain.len()
+    let thick: Vec<f32> = []
+    for i in 0..m { thick.push(std.f32.sqrt(load[i])) }
+    // Round off the forks.
+    for _pass in 0..5 {
+        let before = chain[0]
+        let was = thick[0]
+        for i in 1..(m - 1) {
+            let here = chain[i]
+            let now = thick[i]
+            chain[i] = before.add(chain[i + 1]).mul(0.25).add(here.mul(0.5))
+            thick[i] = 0.25 * (was + thick[i + 1]) + 0.5 * now
+            before = here
+            was = now
+        }
+    }
+    let seed = h.paths[path].seed
+    let turn = std.f32.atan2(0.0 - leaf.z, leaf.x) + 2.6 * (chance(seed ^ 11) - 0.5)
+    let rank = 0.22 + 0.78 * std.f32.sqrt(chance(seed ^ 12))
+
+    // From a root tip on the disc up into the trunk. Roots gather into bundles away from the trunk.
+    let line: Vec<bloodshot.V3> = []
+    let weight: Vec<f32> = []
+    let flare = 1.0 + 0.30 * std.f32.exp(0.0 - ROOT_Y / 0.30)
+    let trunk_r = THICK * thick[0] * rank * flare
+    let bundle = TAU / 11.0
+    let slot = std.f32.round(turn / bundle)
+    let gather = (slot + 0.5 * (chance(stir(slot.to_i64().to_u64())) - 0.5)) * bundle
+    let far = 0.24 + 0.72 * std.f32.pow(chance(seed ^ 13), 1.5)
+    let tip_turn = turn + 0.70 * (gather - turn) + 0.16 * (chance(seed ^ 14) - 0.5)
+    let tip = vec(far * std.f32.cos(tip_turn), 0.004, 0.0 - far * std.f32.sin(tip_turn))
+    let mid_turn = turn + 0.22 * (gather - turn)
+    let knee_r = trunk_r * 1.25
+    let knee = vec(knee_r * std.f32.cos(mid_turn), 0.0, 0.0 - knee_r * std.f32.sin(mid_turn))
+    let base = chain[0].add(vec(trunk_r * std.f32.cos(turn), 0.0, 0.0 - trunk_r * std.f32.sin(turn)))
+    for i in 0..16 {
+        let u = i.to_f32() / 16.0
+        let a = tip.lerp(knee, u)
+        let b = knee.lerp(base, u)
+        line.push(a.lerp(b, u))
+        weight.push(200.0 + (load[0] - 200.0) * u * u)
+    }
+
+    // Carry a frame along the wood so a strand keeps its side of the branch.
+    let side = vec(1.0, 0.0, 0.0)
+    for i in 0..m {
+        let ahead = chain[std.num.min<u64>(i + 1, m - 1)]
+        let behind = chain[if i > 0 { i - 1 } else { 0 }]
+        let along = ahead.sub(behind).unit()
+        side = side.sub(along.mul(side.dot(along))).unit()
+        let other = along.cross(side)
+        let twist = turn - 0.9 * i.to_f32() * GRAIN * std.f32.min(1.0, thick[i] / 30.0)
+        let foot = 1.0 + 0.30 * std.f32.exp(0.0 - chain[i].y / 0.30)
+        let r = THICK * thick[i] * rank * foot
+        line.push(chain[i].add(side.mul(r * std.f32.cos(twist))).add(other.mul(r * std.f32.sin(twist))))
+        weight.push(thick[i] * thick[i])
+    }
+
+    let steps: Vec<f32> = [0.0]
+    for i in 1..line.len() { steps.push(steps[i - 1] + line[i].distance(line[i - 1])) }
+    let length = steps[line.len() - 1]
+    let i: u64 = 0
+    for k in 0..POINTS {
+        let s = length * k.to_f32() / (POINTS - 1).to_f32()
+        while i + 2 < line.len() && steps[i + 1] < s { i += 1 }
+        let room = steps[i + 1] - steps[i]
+        let u = if room > 0.0 { ui.clamp01((s - steps[i]) / room) } else { 0.0 }
+        let q = line[i].lerp(line[i + 1], u)
+        out.push(q.x)
+        out.push(q.y)
+        out.push(q.z)
+        out.push(weight[i] + (weight[i + 1] - weight[i]) * u)
+    }
+    length
+}
+
+// ── The score: when every light starts and arrives ─────────────────────────────────────────────
+
+priv const NEVER: f32 = 1000.0
+
+/// One file from its birth to its death. A path that comes back gets a new life.
+@derive(Copy)
+priv struct Life {
+    path: u64
+    start: f32
+    leaf: f32
+    death: f32
+    /// 0 for a normal climb, above 0 for the burst (its share of the surge), below 0 before the
+    /// burst (minus its speed).
+    haste: f32
+}
+
+@derive(Copy)
+priv struct Pulse { life: u64, commit: u64, start: f32, glow: f32 }
+
+@derive(Copy)
+priv struct Mark { start: f32, angle: f32, radius: f32, size: f32, glow: f32 }
+
+/// What the kernel, the captions and the sound all read.
+priv struct Score {
+    lives: Vec<Life> = []
+    pulses: Vec<Pulse> = []
+    /// (life, film time) of every light that reached a leaf, in order.
+    touches: Vec<(u64, f32)> = []
+    marks: Vec<Mark> = []
+    born: Vec<f32> = []
+    /// Inner radius of every day's band and, last, the rim.
+    rings: Vec<f32> = []
+    releases: Vec<Mark> = []
+    /// Leaf arrivals and departures, sorted.
+    grown: Vec<f32> = []
+    gone: Vec<f32> = []
+    length: Vec<f32> = []
+    longest: f32 = 0.0
+}
+
+/// Radius of the disc inside the first day's ring, and of the whole disc. The camera is set for them.
+priv const HUB: f32 = 0.46
+priv const RIM: f32 = 3.101
+
+priv fn surge_time(way: f32, longest: f32) -> f32 {
+    let y = ui.clamp01(way / (longest * 1.06))
+    SURGE_S * (0.5 - std.f32.sin(std.f32.asin(1.0 - 2.0 * y) / 3.0))
+}
+
+priv fn Score.mark(s: Score, day: f64, start: f32, seed: u64) -> Mark {
+    let d = day.to_u64()
+    let band = s.rings[d + 1] - s.rings[d]
+    let radius = s.rings[d] + band * (0.16 + 0.68 * chance(seed))
+    // Commits of the same second would hide each other, so each stands a little aside.
+    let aside = 0.05 * (chance(seed ^ 77) - 0.5) / radius
+    Mark { start, angle: TAU * std.f64.fract(day).to_f32() + aside, radius, size: 0.0, glow: 1.0 }
+}
+
+priv fn compose(h: History, clock: Clock, burst: u64, length: Vec<f32>) -> Score {
+    let s = Score { length: length.clone() }
+    for i in 0..length.len() { s.longest = std.f32.max(s.longest, length[i]) }
+
+    // Ring widths follow the day's commits, the way wet years make wide rings.
+    let days = clock.of(h.log[h.log.len() - 1].at).to_u64() + 1
+    let count: Vec<f32> = Vec.filled(days, 0.0)
+    for c in h.log { count[clock.of(c.at).to_u64()] += 1.0 }
+    let most: f32 = 1.0
+    for c in count { most = std.f32.max(most, c) }
+    // Together they always fill the same disc, whatever the number of days.
+    let sum: f32 = 0.0
+    for c in count { sum += 0.052 + 0.335 * std.f32.sqrt(c / most) }
+    let fit = (RIM - HUB) / sum
+    s.rings.push(HUB)
+    for d in 0..days { s.rings.push(s.rings[d] + fit * (0.052 + 0.335 * std.f32.sqrt(count[d] / most))) }
+
+    for i in 0..h.log.len() { s.born.push(clock.film(clock.of(h.log[i].at))) }
+    for i in 0..h.log.len() {
+        let m = s.mark(clock.of(h.log[i].at), s.born[i], i * 7 + 3)
+        m.size = std.f32.ln(1.0 + h.log[i].count.to_f32())
+        // A lonely commit shines brighter than one in a crowd.
+        let j = i
+        while j > 0 && s.born[i] - s.born[j - 1] < 0.25 { j -= 1 }
+        let k = i
+        while k + 1 < s.born.len() && s.born[k + 1] - s.born[i] < 0.25 { k += 1 }
+        m.glow = 1.0 + 9.0 * std.f32.exp(0.0 - (k - j).to_f32() / 14.0)
+        s.marks.push(m)
+    }
+    for i in 0..h.releases.len() {
+        let day = clock.of(h.releases[i].at)
+        s.releases.push(s.mark(day, clock.film(day), i * 131 + 9))
+    }
+
+    let current: Vec<u64> = Vec.filled(h.paths.len(), 0)
+    for i in 0..h.log.len() {
+        let c = h.log[i]
+        let share = s.marks[i].glow / std.f32.pow(c.count.to_f32(), 0.35)
+        // Before the burst the lights of one commit climb side by side, whatever their way.
+        let mean: f32 = 0.0
+        for k in c.first..(c.first + c.count) { mean += length[h.changes[k].path] / c.count.to_f32() }
+        for k in c.first..(c.first + c.count) {
+            let change = h.changes[k]
+            let way = length[change.path]
+            let start = s.born[i] + CROSS_S
+            let life = s.lives.len()
+            if change.kind == Kind.Add {
+                let seed = h.paths[change.path].seed
+                let vary = chance(seed ^ 22)
+                let haste: f32 = 0.0
+                if i < burst { haste = 0.0 - CLIMB_EARLY * way / mean * (0.93 + 0.14 * vary) }
+                if i == burst {
+                    haste = 0.86 + 0.28 * vary
+                    start += SURGE_SPREAD * chance(seed ^ 21)
+                }
+                let leaf = start + if i == burst { surge_time(way / haste, s.longest) } else { way / if i < burst { 0.0 - haste } else { CLIMB } }
+                current[change.path] = life
+                s.lives.push(Life { path: change.path, start, leaf, death: NEVER, haste })
+                s.touches.push((life, leaf))
+                s.grown.push(leaf)
+            } else {
+                life = current[change.path]
+                let arrive = start + way / if i < burst { 0.0 - s.lives[life].haste } else { CLIMB }
+                if change.kind == Kind.Remove {
+                    s.lives[life].death = arrive
+                    s.gone.push(arrive)
+                } else {
+                    s.touches.push((life, arrive))
+                }
+            }
+            s.pulses.push(Pulse { life, commit: i, start: start - CROSS_S, glow: share })
+        }
+    }
+    s.grown.sort_by { a, b => ascending(a, b) }
+    s.gone.sort_by { a, b => ascending(a, b) }
+    s
+}
+
+/// The size of the tree at every tick of the clock: it follows the number of files it carries.
+priv fn stature(s: Score) -> Vec<f32> {
+    let n = ticks()
+    let rate: Vec<f64> = Vec.filled(n + 2, 0.0)
+    let fall: Vec<f64> = Vec.filled(n + 2, 0.0)
+    for l in s.lives {
+        let a = std.num.min<u64>((l.start * CLOCK_HZ).to_u64(), n)
+        let b = std.num.clamp<u64>((l.leaf * CLOCK_HZ).to_u64(), a + 1, n + 1)
+        let r = 1.0 / (b - a).to_f64()
+        rate[a] += r
+        rate[b] -= r
+        if l.death < NEVER { fall[std.num.min<u64>((l.death * CLOCK_HZ).to_u64(), n)] += 1.0 }
+    }
+    let mass: Vec<f64> = []
+    let slope: f64 = 0.0
+    let sum: f64 = 0.0
+    let most: f64 = 1.0
+    for k in 0..n {
+        slope += rate[k]
+        sum += slope - fall[k]
+        mass.push(sum)
+        most = std.f64.max(most, sum)
+    }
+    // Two gentle steps behind the count, so the tree never jumps.
+    let out: Vec<f32> = []
+    let ease = 1.0 - std.f32.exp(-1.0 / (CLOCK_HZ * 0.11))
+    let near = SPROUT
+    let far = SPROUT
+    for k in 0..n {
+        let want = SPROUT + (1.0 - SPROUT) * std.f64.sqrt(std.f64.max(mass[k], 0.0) / most).to_f32()
+        near += (want - near) * ease
+        far += (near - far) * ease
+        out.push(far)
+    }
+    out
+}
+
+priv fn at_tick(v: Vec<f32>, t: f32) -> f32 {
+    let x = std.num.clamp<f32>(t * CLOCK_HZ, 0.0, (v.len() - 1).to_f32())
+    let i = std.num.min<u64>(x.to_u64(), v.len() - 2)
+    v[i] + (v[i + 1] - v[i]) * (x - i.to_f32())
+}
+
+// ── Sound ──────────────────────────────────────────────────────────────────────────────────────
+
+priv const RATE: f32 = 48000.0
+/// Five notes on D. Whatever sounds together fits together.
+priv const NOTES: [f32; 5] = [293.66, 329.63, 369.99, 440.0, 493.88]
+/// One chord per release, each a step above the last. The seventh is home, an octave up.
+priv const CHORDS: [[f32; 4]; 7] = [
+    [293.66, 440.0, 587.33, 739.99], [329.63, 493.88, 659.26, 783.99], [369.99, 440.0, 587.33, 880.0]
+    [392.0, 493.88, 587.33, 987.77], [440.0, 554.37, 659.26, 1108.73], [493.88, 587.33, 739.99, 1174.66]
+    [587.33, 739.99, 880.0, 1174.66]
+]
+
+/// A sine that swells for `rise` seconds until `at` and then dies away.
+@derive(Copy)
+priv struct Tone { at: f32, hz: f32, level: f32, fall: f32, rise: f32 = 0.0004, pan: f32 = 0.0 }
+
+priv fn Tone.play(n: Tone, mut out: Vec<f32>) {
+    let frames = out.len() / 2
+    let from = (std.f32.max(n.at - 5.0 * n.rise, 0.0) * RATE).to_u64()
+    let peak = std.num.max<u64>((n.at * RATE).to_u64(), from)
+    let end = std.num.min<u64>(frames, peak + (n.fall * 6.0 * RATE).to_u64())
+    let step = (TAU * n.hz / RATE).to_f64()
+    let turn_c = std.f64.cos(step)
+    let turn_s = std.f64.sin(step)
+    let x: f64 = 1.0
+    let y: f64 = 0.0
+    let up = std.f32.exp(1.0 / (n.rise * RATE))
+    let down = std.f32.exp(-1.0 / (n.fall * RATE))
+    let gain = n.level * std.f32.exp(0.0 - (peak - from).to_f32() / (n.rise * RATE))
+    let side = (n.pan + 1.0) * 0.78539816
+    let left = std.f32.cos(side)
+    let right = std.f32.sin(side)
+    for i in from..end {
+        let s = y.to_f32() * gain
+        out[2 * i] += s * left
+        out[2 * i + 1] += s * right
+        let next = x * turn_c - y * turn_s
+        y = x * turn_s + y * turn_c
+        x = next
+        gain *= if i < peak { up } else { down }
+    }
+}
+
+/// A struck bell: the tone and its overtones.
+priv fn bell(mut out: Vec<f32>, n: Tone, over: [(f32, f32, f32); 3]) {
+    n.play(mut out)
+    for o in over { Tone { hz: n.hz * o.0, level: n.level * o.1, fall: n.fall * o.2, ..n }.play(mut out) }
+}
+
+/// A thud whose pitch drops from `hz + drop` to `hz`.
+priv fn thud(mut out: Vec<f32>, at: f32, hz: f32, drop: f32, level: f32, fall: f32) {
+    let from = (at * RATE).to_u64()
+    let end = std.num.min<u64>(out.len() / 2, from + (fall * 6.0 * RATE).to_u64())
+    let phase: f32 = 0.0
+    for i in from..end {
+        let s = (i - from).to_f32() / RATE
+        phase += (hz + drop * std.f32.exp(0.0 - s / 0.06)) / RATE
+        phase -= std.f32.floor(phase)
+        let v = level * std.f32.sin(TAU * phase) * std.f32.exp(0.0 - s / fall) * std.f32.min(1.0, s / 0.004)
+        out[2 * i] += v
+        out[2 * i + 1] += v
+    }
+}
+
+/// A hall: eight delay lines that feed each other and lose their highs on the way.
+priv fn hall(mut out: Vec<f32>, wet: f32, seconds: f32) {
+    let spans: [u64; 8] = [1427, 1783, 2141, 2521, 2887, 3299, 3767, 4177]
+    let lines: Vec<f32> = Vec.filled(8 * 4177, 0.0)
+    let keep: [f32; 8] = [0.0; 8]
+    for k in 0..8 { keep[k] = std.f32.pow(10.0, -3.0 * spans[k].to_f32() / (seconds * RATE)) }
+    let low: [f32; 8] = [0.0; 8]
+    let deep: [f32; 2] = [0.0; 2]
+    for n in 0..(out.len() / 2) {
+        let sum: f32 = 0.0
+        let send: [f32; 2] = [0.0; 2]
+        for k in 0..8 {
+            let x = lines[k * 4177 + n % spans[k]]
+            low[k] += (x - low[k]) * 0.42
+            sum += low[k]
+            send[k % 2] += low[k]
+        }
+        // Only what lies above the bass goes into the hall.
+        let feed: [f32; 2] = [0.0; 2]
+        for c in 0..2 {
+            deep[c] += (out[2 * n + c] - deep[c]) * 0.022
+            feed[c] = out[2 * n + c] - deep[c]
+        }
+        for k in 0..8 { lines[k * 4177 + n % spans[k]] = feed[k % 2] + keep[k] * (low[k] - 0.25 * sum) }
+        out[2 * n] += wet * send[0]
+        out[2 * n + 1] += wet * send[1]
+    }
+}
+
+/// The top-level folder above `folder`, or 0 for files in the root of the repository.
+priv fn top_of(h: History, folder: u64) -> u64 {
+    let f = folder
+    while f != 0 && h.tree[f].parent != 0 { f = h.tree[f].parent }
+    f
+}
+
+/// Every sound belongs to something in the film: a commit, a leaf, a midnight, a release. `rank`
+/// is the place of each top-level folder by size, `size` the height of the tree.
+priv fn sing(h: History, s: Score, clock: Clock, wood: Plant, rank: Vec<u64>, size: Vec<f32>, burst: u64) -> audio.sfx.Track {
+    let track = audio.sfx.Track.new(bloodshot.ms(LENGTH_MS), 48000u32)
+    let frames = track.samples.len() / 2
+    let glass: [(f32, f32, f32); 3] = [(2.0, 0.30, 0.5), (3.0, 0.10, 0.3), (4.2, 0.05, 0.2)]
+    let bronze: [(f32, f32, f32); 3] = [(2.0, 0.45, 0.6), (2.76, 0.28, 0.4), (5.4, 0.10, 0.2)]
+
+    // Commits: the folder gives the note, the number of changes the octave, the place on the disc
+    // the side. A lonely one rings, a crowd becomes rain.
+    for i in 0..s.marks.len() {
+        let m = s.marks[i]
+        let c = h.log[i]
+        let rare = (m.glow - 1.0) / 9.0
+        let place = rank[top_of(h, h.paths[h.changes[c.first].path].folder)]
+        let octave = if c.count <= 1 { 4.0 } else if c.count <= 4 { 2.0 } else if c.count <= 20 { 1.0 } else { 0.5 }
+        let (x, _y) = view_at(m.start).point(vec(m.radius * std.f32.sin(m.angle), 0.0, 0.0 - m.radius * std.f32.cos(m.angle)))
+        bell(mut track.samples, Tone {
+            at: m.start, hz: NOTES[place % 5] * octave, level: (0.017 + 0.10 * rare) * (0.7 + 0.12 * m.size)
+            fall: 0.05 + 0.5 * rare, pan: std.num.clamp<f32>(x / 480.0 - 1.0, -0.8, 0.8)
+        }, glass)
+    }
+    // Leaves: only the first ones and those of the burst are heard, the higher the leaf the higher.
+    for l in s.lives {
+        if l.haste == 0.0 { continue }
+        let p = wood.at[wood.leaf[l.path]]
+        let (x, _y) = view_at(l.leaf).point(p.mul(at_tick(size, l.leaf)))
+        let high = ui.clamp01((p.y - 1.0) / 2.7)
+        let hz = NOTES[(high * 14.9).to_u64() % 5] * if high < 0.336 { 2.0 } else if high < 0.672 { 4.0 } else { 8.0 }
+        let early = l.haste < 0.0
+        Tone {
+            at: l.leaf, hz, level: if early { 0.05 } else { 0.0055 }, fall: if early { 0.4 } else { 0.016 }
+            pan: std.num.clamp<f32>(x / 480.0 - 1.0, -0.8, 0.8)
+        }.play(mut track.samples)
+    }
+    // Midnights.
+    for d in 1..(s.rings.len() - 1) {
+        let at = clock.film(d.to_f64())
+        let slow = if at < BURST_AT { 0.5 } else { 1.0 }
+        bell(mut track.samples, Tone { at, hz: 146.83, level: 0.085 * slow, fall: 0.55 * slow }, bronze)
+    }
+    // The burst: a breath in while its light crosses the disc, a blow when it reaches the roots.
+    let blow = s.born[burst] + CROSS_S
+    for i in 0..4 {
+        Tone { at: blow, hz: CHORDS[0][i] * 0.5, level: 0.10, rise: 0.10, fall: 0.10, pan: 0.5 * i.to_f32() - 0.75 }.play(mut track.samples)
+    }
+    thud(mut track.samples, blow, 41.0, 95.0, 0.50, 0.60)
+    thud(mut track.samples, blow, 82.0, 170.0, 0.20, 0.16)
+    // Releases.
+    for i in 0..s.releases.len() {
+        let at = s.releases[i].start
+        let chord = CHORDS[i % 7]
+        Tone { at: at + 0.02, hz: chord[0] * 0.5, level: 0.10, rise: 0.02, fall: 1.0 }.play(mut track.samples)
+        for k in 0..4 {
+            bell(mut track.samples, Tone {
+                at: at + 0.02 + 0.055 * k.to_f32(), hz: chord[k], level: 0.075, rise: 0.008, fall: 0.95, pan: 0.36 * k.to_f32() - 0.54
+            }, glass)
+        }
+    }
+    // The last light lands.
+    let last: f32 = 0.0
+    for t in s.touches { last = std.f32.max(last, t.1) }
+    let home: [(f32, f32, f32); 7] = [
+        (73.42, 0.13, 0.0), (146.83, 0.10, -0.2), (220.0, 0.08, 0.3), (293.66, 0.07, -0.4), (369.99, 0.055, 0.45)
+        (440.0, 0.05, -0.6), (659.26, 0.032, 0.6)
+    ]
+    for v in home { Tone { at: last, hz: v.0, level: v.1, rise: 0.09, fall: 1.35, pan: v.2 }.play(mut track.samples) }
+
+    // Under it all a chord that follows the tree: louder when more commits land, and rising an
+    // octave while the tree shoots up.
+    let rate: Vec<f32> = Vec.filled(ticks() + 1, 0.0)
+    for b in s.born { rate[(b * CLOCK_HZ).to_u64()] += 1.0 }
+    let level: Vec<f32> = []
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let most: f32 = 0.001
+    for k in 0..ticks() {
+        a += (rate[k] - a) * 0.011
+        b += (a - b) * 0.011
+        level.push(b)
+        most = std.f32.max(most, b)
+    }
+    let voices: [(f32, f32); 6] = [(73.42, 1.0), (110.0, 0.7), (110.3, 0.7), (146.83, 0.45), (147.1, 0.45), (220.2, 0.18)]
+    let phase: [f32; 6] = [0.0; 6]
+    let climb: f32 = 0.0
+    for n in 0..frames {
+        let t = n.to_f32() / RATE
+        let tall = at_tick(size, t)
+        let busy = std.f32.sqrt(at_tick(level, t) / most)
+        let swell = (0.012 + 0.030 * tall * tall + 0.050 * busy) * soft(0.0, 0.9, t)
+        let mono: f32 = 0.0
+        let wide_l: f32 = 0.0
+        let wide_r: f32 = 0.0
+        for k in 0..6 {
+            phase[k] += voices[k].0 / RATE
+            phase[k] -= std.f32.floor(phase[k])
+            let v = std.f32.sin(TAU * phase[k]) * voices[k].1
+            if k == 0 { mono += v } else if k % 2 == 1 { wide_l += v } else { wide_r += v }
+        }
+        let push = ui.clamp01((at_tick(size, t + 0.02) - at_tick(size, t - 0.02)) / 0.022)
+        climb += 73.42 * (1.0 + ui.clamp01((tall - SPROUT) / 0.78)) / RATE
+        climb -= std.f32.floor(climb)
+        let rush = 0.13 * push * (std.f32.sin(TAU * climb) + 0.5 * std.f32.sin(2.0 * TAU * climb) + 0.25 * std.f32.sin(3.0 * TAU * climb))
+        track.samples[2 * n] += swell * (mono + wide_l + 0.4 * wide_r) + rush
+        track.samples[2 * n + 1] += swell * (mono + wide_r + 0.4 * wide_l) + rush
+    }
+    hall(mut track.samples, 0.17, 2.3)
+    for n in 0..frames {
+        let t = n.to_f32() / RATE
+        let g = 1.0 - soft(18.9, 19.95, t)
+        track.samples[2 * n] *= g
+        track.samples[2 * n + 1] *= g
+    }
+    track
+}
+
+// ── Everything the kernel reads ────────────────────────────────────────────────────────────────
+
+priv const HEAD: u64 = 64
+/// Threads of the kernel, one dot of light each.
+priv const DOTS: u64 = 1920 * 4320
+/// Dots per leaf, per commit mark, per ring line, on the disc and per release: as in the kernel.
+priv const LEAF_DOTS: u64 = 56
+priv const MARK_DOTS: u64 = 20
+priv const LINE_DOTS: u64 = 4000
+priv const DISC_DOTS: u64 = 200_000
+priv const STAR_DOTS: u64 = 900
+
+/// The kernel's input: a header of sizes and offsets, the strands, then the score.
+priv fn pack(h: History, s: Score, clock: Clock, move strands: Vec<f32>) -> Vec<f32> fails { bloodshot.Error } {
+    let d: Vec<f32> = Vec.filled(HEAD, 0.0)
+    d.append_copy(strands)
+    d[0] = h.paths.len().to_f32()
+    d[1] = s.lives.len().to_f32()
+    d[2] = d.len().to_f32()
+    // Lights that reached each life, grouped by life and in order of time.
+    let first: Vec<u64> = Vec.filled(s.lives.len() + 1, 0)
+    for t in s.touches { first[t.0 + 1] += 1 }
+    let work: Vec<u64> = []
+    for i in 0..s.lives.len() {
+        work.push(first[i + 1])
+        first[i + 1] += first[i]
+    }
+    for i in 0..s.lives.len() {
+        let l = s.lives[i]
+        d.push(l.path.to_f32())
+        d.push(l.start)
+        d.push(s.length[l.path])
+        d.push(l.haste)
+        d.push(l.leaf)
+        d.push(l.death)
+        d.push(first[i].to_f32())
+        d.push((first[i + 1] - first[i]).to_f32())
+    }
+    d[3] = s.touches.len().to_f32()
+    d[4] = d.len().to_f32()
+    let base = d.len()
+    for _t in 0..s.touches.len() { d.push(0.0) }
+    let fill = first.clone()
+    for t in s.touches {
+        d[base + fill[t.0]] = t.1
+        fill[t.0] += 1
+    }
+    d[5] = s.pulses.len().to_f32()
+    d[6] = d.len().to_f32()
+    for q in s.pulses {
+        d.push(q.life.to_f32())
+        d.push(q.commit.to_f32())
+        d.push(q.start)
+        d.push(q.glow)
+    }
+    d[7] = s.marks.len().to_f32()
+    d[8] = d.len().to_f32()
+    for m in s.marks {
+        d.push(m.start)
+        d.push(m.angle)
+        d.push(m.radius)
+        d.push(m.size)
+        d.push(m.glow)
+        d.push(0.0)
+        d.push(0.0)
+        d.push(0.0)
+    }
+    d[9] = (s.rings.len() - 1).to_f32()
+    d[10] = d.len().to_f32()
+    for r in s.rings { d.push(r) }
+    d[11] = s.releases.len().to_f32()
+    d[12] = d.len().to_f32()
+    for m in s.releases {
+        d.push(m.start)
+        d.push(m.angle)
+        d.push(m.radius)
+        d.push(0.0)
+    }
+    d[13] = s.longest
+    d[14] = d.len().to_f32()
+    for day in clock.days { d.push(day.to_f32()) }
+    // A file is hot when it was worked on as often as the busiest twentieth.
+    work.sort_by { a, b => a.cmp(b) }
+    d[15] = 1.0 / std.f32.max(1.0, std.f32.log2(work[work.len() * 19 / 20].to_f32()))
+    d[16] = BURST_AT - 0.01
+    // Dots left for the lights and the strands.
+    let rest = s.lives.len() * LEAF_DOTS + s.marks.len() * MARK_DOTS + d[9].to_u64() * LINE_DOTS + DISC_DOTS
+        + s.releases.len() * STAR_DOTS
+    if rest + s.pulses.len() * 8 + s.lives.len() * 64 > DOTS {
+        fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "this history has more changes than the film has dots")
+    }
+    let comet = std.num.min<u64>(44, (DOTS - rest) / 4 / s.pulses.len())
+    d[17] = comet.to_f32()
+    d[18] = std.num.min<u64>(640, (DOTS - rest - comet * s.pulses.len()) / s.lives.len()).to_f32()
+    d
+}
+
+// ── The light ──────────────────────────────────────────────────────────────────────────────────
+
+/// Every dot of light in the film is one thread of this kernel. It works out where the dot is at
+/// this moment, projects it and adds its light to one of four planes: white, amber, cyan, ember.
+priv const LIGHT_MSL: str = "
+constant uint PW = 1920u, PH = 1080u;
+constant float ONE = 32768.0f, TAU = 6.2831853f;
+constant uint POINTS = 64u, LEAF = 56u, MARK = 20u, LINE = 4000u, FIELD = 200000u, STAR = 900u;
+constant float CROSS_S = 0.42f, CLIMB = 5.2f, SURGE_S = 2.75f;
+constant uint WHITE = 0u, AMBER = 1u, CYAN = 2u, EMBER = 3u;
+
+struct Eye { float3 at, f, r, u; float k, focus, lens, grown, work, wood; float2 shift; uint tap; };
+
+inline Eye eye_of(constant BmCustomUni &u) {
+    Eye e;
+    e.at = float3(u.params[0], u.params[1], u.params[2]);
+    e.f = normalize(float3(u.params[3], u.params[4], u.params[5]) - e.at);
+    e.r = normalize(cross(e.f, float3(0, 1, 0)));
+    e.u = cross(e.r, e.f);
+    e.k = u.params[6];
+    e.focus = u.params[7];
+    e.lens = u.params[8];
+    e.shift = float2(u.params[9], u.params[10]);
+    e.tap = uint(u.params[12]);
+    e.wood = u.params[13];
+    e.grown = u.params[14];
+    e.work = u.params[15];
+    return e;
+}
+
+inline void put(device atomic_uint *pl, int2 q, uint ch, float e) {
+    if (q.x < 0 || q.y < 0 || q.x >= int(PW) || q.y >= int(PH)) return;
+    atomic_fetch_add_explicit(pl + (ch * PH + uint(q.y)) * PW + uint(q.x), uint(e * ONE + 0.5f), memory_order_relaxed);
+}
+
+inline void dot4(device atomic_uint *pl, float2 at, uint ch, float e) {
+    float2 g = at - 0.5f, b = floor(g), w = g - b;
+    int2 q = int2(b);
+    put(pl, q, ch, e * (1 - w.x) * (1 - w.y));
+    put(pl, q + int2(1, 0), ch, e * w.x * (1 - w.y));
+    put(pl, q + int2(0, 1), ch, e * (1 - w.x) * w.y);
+    put(pl, q + int2(1, 1), ch, e * w.x * w.y);
+}
+
+inline float depth_of(thread const Eye &e, float3 p) { return dot(p - e.at, e.f); }
+
+// A round dot of world radius `size` and radiance `glow`, spread over the lens blur. Air dims
+// what lies behind the trunk and lifts what stands before it.
+inline void light(device atomic_uint *pl, thread const Eye &e, float3 p, float size, float glow, uint ch, uint seed) {
+    float3 d = p - e.at;
+    float z = dot(d, e.f);
+    if (z < 0.05f || glow <= 0.0004f) return;
+    float2 at = float2(0.5f * PW + e.shift.x + e.k * dot(d, e.r) / z, 0.5f * PH + e.shift.y - e.k * dot(d, e.u) / z);
+    float own = size * e.k / z;
+    float coc = e.k * e.lens * abs(z - e.focus) / (z * e.focus);
+    float rad = sqrt(own * own + coc * coc);
+    if (at.x < -rad || at.y < -rad || at.x > PW + rad || at.y > PH + rad) return;
+    float energy = glow * max(1.0f, 3.1416f * own * own) * clamp(exp(-0.24f * (z - e.focus)), 0.35f, 2.0f);
+    if (rad < 0.8f) { dot4(pl, at, ch, energy); return; }
+    uint n = clamp(uint(1.2f * rad * rad), 5u, 72u);
+    float turn = TAU * bm_u01(bm_hash32(seed ^ (e.tap * 0x9E3779B9u)));
+    for (uint i = 0u; i < n; ++i) {
+        float a = turn + 2.3999632f * float(i), q = rad * sqrt((float(i) + 0.5f) / float(n));
+        dot4(pl, at + q * float2(cos(a), sin(a)), ch, energy / float(n));
+    }
+}
+
+inline float4 path_at(device const float4 *g, uint path, float s) {
+    float x = saturate(s) * float(POINTS - 1u);
+    uint i = min(uint(x), POINTS - 2u);
+    float f = x - float(i);
+    device const float4 *q = g + path * POINTS + i;
+    float4 b = q[0], c = q[1];
+    float4 a = i > 0u ? q[-1] : 2.0f * b - c;
+    float4 e = i + 2u < POINTS ? q[2] : 2.0f * c - b;
+    return b + 0.5f * f * (c - a + f * (2.0f * a - 5.0f * b + 4.0f * c - e + f * (3.0f * (b - c) + e - a)));
+}
+
+// Days since the first midnight at film time t.
+inline float day_at(device const float *clock, float t) {
+    float x = clamp(t * 240.0f, 0.0f, 4799.0f);
+    uint i = uint(x);
+    return mix(clock[i], clock[i + 1u], x - float(i));
+}
+
+// How many lights reached this leaf before t, and when the last one did.
+inline float2 worked(device const float *touch, uint n, float t) {
+    uint lo = 0u, hi = n;
+    while (lo < hi) { uint m = (lo + hi) / 2u; if (touch[m] <= t) lo = m + 1u; else hi = m; }
+    return float2(float(lo), lo > 0u ? touch[lo - 1u] : -100.0f);
+}
+
+inline float climbed(float s, float haste, float longest) {
+    if (haste <= 0.0f) return s * (haste < 0.0f ? -haste : CLIMB);
+    float u = saturate(s / SURGE_S);
+    return haste * longest * 1.06f * u * u * (3.0f - 2.0f * u);
+}
+
+// The gold of a release, `way` units above the root tips: a front climbs the tree and the wood
+// behind it cools slowly, so releases that follow each other keep the tree warm.
+inline float wave(device const float *rel, uint n, float t, float way) {
+    float most = 0;
+    for (uint i = 0u; i < n; ++i) {
+        float s = t - rel[i * 4u] - 0.40f;
+        if (s <= 0 || s > 4.5f) continue;
+        float d = way - 3.6f * s, front = exp(-d * d / 0.09f);
+        most = max(most, (d > 0 ? 0.85f * front : 0.55f * exp(d / 3.4f) + 0.30f * front) * smoothstep(4.5f, 1.5f, s));
+    }
+    return most;
+}
+
+// And its golden circle on the disc, around the hour of the release.
+inline float ripple(device const float *rel, uint n, float t, float2 p) {
+    float sum = 0;
+    for (uint i = 0u; i < n; ++i) {
+        float s = t - rel[i * 4u];
+        if (s <= 0 || s > 2.0f) continue;
+        float a = rel[i * 4u + 1u];
+        float d = (distance(p, rel[i * 4u + 2u] * float2(sin(a), -cos(a))) - 2.7f * s) / 0.09f;
+        sum += exp(-d * d) * (1.0f - s / 2.0f);
+    }
+    return sum;
+}
+
+kernel void field_seed(texture2d<half, access::write> sheet [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
+    sheet.write(half4(0), p);
+}
+
+kernel void field_scatter(constant BmCustomUni &u [[buffer(1)]], device const float *d [[buffer(3)]],
+                          device atomic_uint *pl [[buffer(5)]], device const float *look [[buffer(7)]],
+                          uint2 cell [[thread_position_in_grid]]) {
+    uint i = cell.y * PW + cell.x;
+    Eye e = eye_of(u);
+    float t = u.time_s, day = u.params[11], longest = d[13];
+    device const float4 *g = (device const float4 *)(d + 64);
+    uint lives = uint(d[1]), pulses = uint(d[5]), commits = uint(d[7]), days = uint(d[9]), releases = uint(d[11]);
+    device const float *life0 = d + uint(d[2]), *touch0 = d + uint(d[4]), *pulse0 = d + uint(d[6]);
+    device const float *mark0 = d + uint(d[8]), *ring = d + uint(d[10]), *rel = d + uint(d[12]), *clock = d + uint(d[14]);
+    uint COMET = uint(d[17]), STRAND = uint(d[18]);
+    uint h = bm_hash32(i * 2654435761u + 17u);
+    float h1 = bm_u01(h), h2 = bm_u01(bm_hash32(h + 1u)), h3 = bm_u01(bm_hash32(h + 2u));
+
+    // Strands.
+    if (i < lives * STRAND) {
+        uint n = i / STRAND, j = i % STRAND;
+        device const float *l = life0 + n * 8u;
+        if (t < l[1] || t > l[5] + 1.2f) return;
+        float len = l[2], s = (float(j) + 0.5f + 0.5f * (h1 - 0.5f)) / float(STRAND), way = s * len;
+        float tip = min(climbed(t - l[1], l[3], longest), len);
+        if (way > tip) return;
+        uint path = uint(l[0]);
+        float4 p = path_at(g, path, s);
+        p.xyz *= e.grown;
+        float z = depth_of(e, p.xyz);
+        if (z < 0.05f) return;
+        // Thick wood shows only some of its strands, but each one whole.
+        float pick = bm_u01(bm_hash32(path * 40503u + 7u));
+        float keep = pow(max(p.w / 5.0f, 1.0f), -look[0]) * clamp(pow(9.0f / z, 0.7f), 0.5f, 5.0f);
+        float seen = l[3] < 0.0f ? 1.0f : saturate((keep * 1.3f - pick) / (keep * 0.3f));
+        if (seen <= 0.0f) return;
+        float2 w = worked(touch0 + uint(l[6]), uint(l[7]), t);
+        float heat = saturate(log2(max(w.x, 1.0f)) * d[15]);
+        float young = t < l[4] ? 1.0f : exp(-(day - day_at(clock, l[4])) / look[10]);
+        float front = l[3] > 0.0f && tip < len ? exp((way - tip) / 0.09f) : 0.0f;
+        float gold = wave(rel, releases, t, way);
+        float dying = t > l[5] ? exp(-(t - l[5]) / 0.25f) : 1.0f;
+        float close = e.k / (z * 175.0f);
+        float glow = look[1] * (0.7f + 0.6f * h3) * mix(1.0f, 0.5f, smoothstep(0.25f, 0.75f, s)) * dying * seen * pow(close, 0.6f) * e.work * e.wood;
+        bool amber = bm_u01(bm_hash32(path * 7919u + 3u)) < mix(0.52f, 0.10f, s) + 0.7f * heat;
+        uint ch = h2 < 0.75f * young ? CYAN : amber ? AMBER : WHITE;
+        light(pl, e, p.xyz, 0.0021f, glow * (ch == AMBER ? 1.9f : 1.0f), ch, h);
+        if (front > 0.02f) light(pl, e, p.xyz, 0.0024f, 1.3f * front * seen, WHITE, h + 5u);
+        if (gold > 0.03f) light(pl, e, p.xyz, 0.0024f, look[5] * gold * seen, AMBER, h + 7u);
+        return;
+    }
+    i -= lives * STRAND;
+
+    // Leaves.
+    if (i < lives * LEAF) {
+        uint n = i / LEAF, j = i % LEAF;
+        device const float *l = life0 + n * 8u;
+        float age = t - l[4];
+        if (age <= 0.0f || t > l[5] + 2.6f) return;
+        uint path = uint(l[0]);
+        float3 at = path_at(g, path, 1.0f).xyz * e.grown;
+        float3 along = normalize(at - path_at(g, path, 0.97f).xyz * e.grown + float3(0, 0.0001f, 0));
+        uint q = bm_hash32(n + 91u);
+        float3 any = normalize(float3(bm_u01(q) - 0.5f, bm_u01(q + 1u) - 0.5f, bm_u01(q + 2u) - 0.5f));
+        float3 side = normalize(cross(along, any));
+        float2 w = worked(touch0 + uint(l[6]), uint(l[7]), t);
+        float since = t - w.y, hit = exp(-since / 0.18f);
+        float fresh = exp(-(day - day_at(clock, w.y)) / look[10]);
+        float heat = saturate(log2(max(w.x, 1.0f)) * d[15]);
+        // A leaf trembles when a light reaches it.
+        float shake = 0.45f * sin(34.0f * since) * exp(-since / 0.20f) * step(1.5f, w.x);
+        along = normalize(along + shake * side);
+        side = normalize(cross(along, any));
+        float size = 0.045f * (0.75f + 0.6f * bm_u01(q + 3u)) * (1.0f - 0.8f * exp(-age / 0.10f)) * (1.0f + 0.30f * hit);
+        float a = (float(j) + 0.5f) / float(LEAF);
+        float b = (2.0f * h1 - 1.0f) * 0.30f * sin(3.1416f * pow(a, 0.8f));
+        float3 p = at + size * (along * a + side * b);
+        if (t > l[5]) {
+            // A deleted file lets go and falls to the disc.
+            float s = t - l[5], ground = sqrt(max(p.y, 0.1f) / 1.3f), swing = TAU * bm_u01(q + 4u) + 3.0f * s;
+            float down = min(s, ground);
+            p.y = max(p.y - 1.3f * down * down, 0.010f);
+            p.xz += 0.07f * down * float2(cos(swing), sin(swing));
+            light(pl, e, p, 0.0026f, 1.4f * exp(-max(s - ground, 0.0f) / 0.4f), EMBER, h);
+            return;
+        }
+        float gold = wave(rel, releases, t, l[2]);
+        bool amber = bm_u01(q + 6u) < 1.15f * heat;
+        float body = look[2] * (0.45f + 1.1f * bm_u01(q + 5u)) * (amber ? (1.5f + 1.5f * heat) * e.work : 1.0f);
+        body *= max(e.k / (depth_of(e, p) * 175.0f), 0.3f) * e.wood;
+        uint ch = h2 < 0.85f * fresh ? CYAN : amber ? AMBER : WHITE;
+        light(pl, e, p, 0.0024f, body * (1.0f + 1.4f * fresh), ch, h);
+        if (hit > 0.02f) light(pl, e, p, 0.0024f, look[3] * hit * e.wood, j % 3u == 0u ? WHITE : CYAN, h + 1u);
+        if (gold > 0.03f) light(pl, e, p, 0.0026f, look[5] * 1.3f * gold, AMBER, h + 2u);
+        return;
+    }
+    i -= lives * LEAF;
+
+    // Lights: a comet per change, over the disc and then up the strand.
+    if (i < pulses * COMET) {
+        uint n = i / COMET, j = i % COMET;
+        device const float *q = pulse0 + n * 4u, *l = life0 + uint(q[0]) * 8u;
+        // The tail is long on the disc and short on the wood, where thousands climb side by side.
+        // The first few lights are seen from close by, so they are drawn eight times finer.
+        bool early = q[2] < d[16], surge = l[3] > 0.0f && q[2] < l[4] - 0.5f && q[2] < d[16] + 0.4f;
+        float tail = mix(0.21f, early ? 0.14f : 0.075f, smoothstep(CROSS_S, CROSS_S + 0.12f, t - q[2]));
+        uint path = uint(l[0]), fine = early ? 8u : 1u;
+        for (uint k = 0u; k < fine; ++k) {
+            float behind = (float(j) + float(k) / float(fine)) / float(COMET), fade = 1.0f - behind;
+            float s = t - q[2] - tail * pow(behind, 1.4f);
+            if (s < 0) return;
+            float3 p;
+            if (s < CROSS_S) {
+                device const float *m = mark0 + uint(q[1]) * 8u;
+                float3 root = g[path * POINTS].xyz * e.grown;
+                float v = s / CROSS_S, go = v * v * (1.6f - 0.6f * v);
+                float turn = atan2(root.x, -root.z) - m[1];
+                turn -= TAU * round(turn / TAU);
+                float a = m[1] + turn * smoothstep(0.3f, 1.0f, v);
+                float r = mix(m[2], length(root.xz), go);
+                p = float3(r * sin(a), 0.012f + 0.05f * sin(3.1416f * v), -r * cos(a));
+            } else {
+                if (surge) return;
+                float way = (s - CROSS_S) * (early ? -l[3] : CLIMB);
+                if (way > l[2]) continue;
+                p = path_at(g, path, way / l[2]).xyz * e.grown;
+            }
+            float glow = look[4] * q[3] * fade * fade, size = 0.0022f + 0.0008f * min(q[3], 4.0f) * step(float(j), 3.0f);
+            if (early) {
+                glow *= 0.5f / float(fine);
+                size = 0.0016f + 0.0040f * pow(fade, 6.0f);
+            } else {
+                glow *= surge ? 0.22f : 1.0f;
+                p += 0.004f * (float3(h1, h2, h3) - 0.5f) * (1.0f + 3.0f * behind);
+            }
+            light(pl, e, p, size, glow, (j + 2u * k) % 5u < 2u ? WHITE : CYAN, h + k);
+        }
+        return;
+    }
+    i -= pulses * COMET;
+
+    // Marks: every commit leaves a dot on its day's ring, at its hour. Amber ones changed many files.
+    if (i < commits * MARK) {
+        uint n = i / MARK, j = i % MARK;
+        device const float *m = mark0 + n * 8u;
+        float s = t - m[0];
+        if (s < 0) return;
+        float spark = exp(-s / 0.22f), fresh = exp(-(day - day_at(clock, m[0])) / 0.10f);
+        float size = 0.0050f + 0.0036f * m[3] + 0.004f * spark * min(m[4], 5.0f);
+        // A lonely mark is seen from close by, so it gets eight times the dots.
+        uint fine = m[4] > 5.0f ? 8u : 1u;
+        for (uint k = 0u; k < fine; ++k) {
+            float o = float(j * fine + k) + 0.5f, v = 2.3999632f * o, q = size * sqrt(o / float(MARK * fine));
+            float3 p = float3(m[2] * sin(m[1]) + q * cos(v), 0.004f, -m[2] * cos(m[1]) + q * sin(v));
+            float share = 1.0f / float(fine);
+            light(pl, e, p, 0.0020f, share * look[6] * (0.6f + 0.35f * m[3]) * (1.0f - 0.8f * fresh), m[3] > 1.9f ? AMBER : WHITE, h + k);
+            light(pl, e, p, 0.0022f, share * (0.9f * fresh + 2.0f * spark * sqrt(m[4])), CYAN, h + 9u + k);
+        }
+        return;
+    }
+    i -= commits * MARK;
+
+    // Ring lines, one per day. They are drawn as the day passes.
+    if (i < days * LINE) {
+        uint n = i / LINE, j = i % LINE;
+        float r = ring[n + 1u];
+        uint count = min(uint(r * 1000.0f), LINE);
+        if (j >= count) return;
+        float part = (float(j) + 0.5f) / float(count);
+        float passed = day - float(n) - part;
+        if (passed < 0) return;
+        float a = TAU * part, edge = exp(-passed / 0.05f);
+        float3 dir = float3(sin(a), 0, -cos(a));
+        float off = 1.3f * depth_of(e, dir * r) / e.k;
+        float gold = ripple(rel, releases, t, dir.xz * r);
+        light(pl, e, dir * r, 0.0018f, look[7] * (1.0f + 3.0f * edge), WHITE, h);
+        light(pl, e, dir * (r + off), 0.0018f, look[7] * 0.40f, EMBER, h + 1u);
+        light(pl, e, dir * (r - off), 0.0018f, look[7] * 0.28f, CYAN, h + 2u);
+        if (gold > 0.03f) light(pl, e, dir * r, 0.0022f, look[5] * 0.8f * gold, AMBER, h + 3u);
+        return;
+    }
+    i -= days * LINE;
+
+    // The surface of the disc: a sunflower of faint dots, brighter toward the end of each day.
+    if (i < FIELD) {
+        float r = ring[days] * sqrt((float(i) + 0.5f) / float(FIELD));
+        float v = 2.3999632f * float(i);
+        float a = v - TAU * floor(v / TAU);
+        float3 p = float3(r * sin(a), 0, -r * cos(a));
+        if (r < ring[0]) {
+            float in = r / ring[0];
+            light(pl, e, p, 0.0016f, look[8] * (0.5f + 1.6f * in * in * in) * smoothstep(0.0f, 0.4f, t), AMBER, h);
+            return;
+        }
+        uint n = 0u;
+        while (n + 1u < days && ring[n + 1u] < r) ++n;
+        float passed = day - float(n) - a / TAU;
+        if (passed < 0) return;
+        float out = (r - ring[n]) / (ring[n + 1u] - ring[n]);
+        float edge = exp(-passed / 0.03f), gold = ripple(rel, releases, t, p.xz);
+        light(pl, e, p, 0.0016f, look[8] * (0.25f + 1.2f * out * out + 6.0f * edge), WHITE, h);
+        if (gold > 0.03f) light(pl, e, p, 0.0022f, look[5] * 0.55f * gold, AMBER, h + 1u);
+        return;
+    }
+    i -= FIELD;
+
+    // Releases stay on the disc as golden discs with a halo ring.
+    if (i < releases * STAR) {
+        uint n = i / STAR, j = i % STAR;
+        device const float *m = rel + n * 4u;
+        float s = t - m[0];
+        if (s < 0) return;
+        float open = 1.0f - exp(-s / 0.12f), v = 2.3999632f * float(j);
+        float q = j < 500u ? 0.026f * sqrt((float(j) + 0.5f) / 500.0f) : 0.048f;
+        float3 p = float3(m[2] * sin(m[1]) + q * open * cos(v), 0.006f, -m[2] * cos(m[1]) + q * open * sin(v));
+        light(pl, e, p, 0.0020f, 0.55f + 2.5f * exp(-s / 0.35f), AMBER, h);
+    }
+}
+"
+
+priv const VIEW_MSL: str = "
+kernel void blood_tree_view(constant BmCustomUni &u [[buffer(1)]], device half4 *img [[buffer(0)]],
+                            device const uint *pl [[buffer(5)]], device const float *look [[buffer(7)]],
+                            uint2 p [[thread_position_in_grid]]) {
+    float2 q = (float2(p) + 0.5f) / float2(u.rw, u.rh);
+    uint2 c = min(uint2(q * float2(PW, PH)), uint2(PW - 1u, PH - 1u));
+    uint i = c.y * PW + c.x, n = PW * PH;
+    float4 e = float4(pl[i], pl[i + n], pl[i + 2u * n], pl[i + 3u * n]) / ONE;
+    float3 rgb = e.x * float3(0.92f, 0.83f, 0.68f) + e.y * float3(1.0f, 0.43f, 0.085f)
+               + e.z * float3(0.24f, 0.78f, 0.95f) + e.w * float3(1.0f, 0.13f, 0.035f);
+    // Words stand in the upper corners, so the light steps back there.
+    float left = smoothstep(0.44f, 0.29f, q.x) * smoothstep(0.36f, 0.20f, q.y);
+    float right = smoothstep(0.80f, 0.90f, q.x) * smoothstep(0.36f, 0.20f, q.y);
+    rgb *= look[9] * (1.0f - 1.8f * fract(u.params[12]) * max(left, right));
+    img[(p.y + u.y0) * u.stride + p.x + u.x0] = half4(half3(min(rgb + float3(0.0062f, 0.0060f, 0.0064f), 60000.0f)), 1.0h);
+}
+"
+
+// ── The camera ─────────────────────────────────────────────────────────────────────────────────
+
+/// Film time, azimuth, distance, eye height, aim height, focal length in pixels, focus before the
+/// trunk, lens radius, the picture's shift in pixels, brightness of wood and leaves. Up close the
+/// tree is darker, so the lights on it carry the picture.
+priv const SHOTS: [[f32; 11]; 8] = [
+    [0.0, -150.0, 1.20, 0.30, 0.24, 1500.0, 0.0, 0.010, 0.0, 0.0, 1.0],
+    [2.9, -124.0, 2.20, 0.72, 0.26, 1500.0, 0.0, 0.010, 0.0, 0.0, 1.0],
+    [4.4, -106.0, 4.90, 1.50, 1.10, 1560.0, 0.0, 0.014, 0.0, 0.0, 1.0],
+    [6.2, -88.0, 7.90, 2.70, 1.85, 1700.0, 0.0, 0.016, 60.0, 0.0, 1.0],
+    [9.2, -66.0, 5.90, 1.50, 1.40, 1600.0, 0.0, 0.024, 260.0, 0.0, 0.5],
+    [12.6, -40.0, 9.00, 4.30, 1.75, 1800.0, 0.0, 0.024, 150.0, -40.0, 0.7],
+    [17.4, 0.0, 16.00, 7.28, 1.55, 2950.0, 0.0, 0.020, 0.0, -50.0, 1.0],
+    [20.0, 0.0, 16.00, 7.28, 1.55, 2950.0, 0.0, 0.020, 0.0, -50.0, 1.0],
+]
+
+/// A smooth curve through one column of `SHOTS` that never overshoots a key.
+priv fn channel(c: u64, t: f32) -> f32 {
+    let last = SHOTS.len() - 1
+    if t <= SHOTS[0][0] { return SHOTS[0][c] }
+    if t >= SHOTS[last][0] { return SHOTS[last][c] }
+    let i: u64 = 0
+    while SHOTS[i + 1][0] <= t { i += 1 }
+    let span = SHOTS[i + 1][0] - SHOTS[i][0]
+    let u = (t - SHOTS[i][0]) / span
+    let a = slope(c, i) * span
+    let b = slope(c, i + 1) * span
+    let u2 = u * u
+    let u3 = u2 * u
+    SHOTS[i][c] * (2.0 * u3 - 3.0 * u2 + 1.0) + a * (u3 - 2.0 * u2 + u) + SHOTS[i + 1][c] * (3.0 * u2 - 2.0 * u3) + b * (u3 - u2)
+}
+
+priv fn slope(c: u64, i: u64) -> f32 {
+    if i == 0 || i + 1 >= SHOTS.len() { return 0.0 }
+    let before = (SHOTS[i][c] - SHOTS[i - 1][c]) / (SHOTS[i][0] - SHOTS[i - 1][0])
+    let after = (SHOTS[i + 1][c] - SHOTS[i][c]) / (SHOTS[i + 1][0] - SHOTS[i][0])
+    if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
+}
+
+@derive(Copy)
+priv struct View {
+    eye: bloodshot.V3
+    aim: bloodshot.V3
+    focal: f32
+    focus: f32
+    lens: f32
+    dx: f32
+    dy: f32
+    wood: f32
+}
+
+priv fn view_at(t: f32) -> View {
+    let a = channel(1, t) * 0.017453293
+    let dist = channel(2, t)
+    let high = channel(3, t)
+    let aim = vec(0.0, channel(4, t), 0.0)
+    let flat = std.f32.sqrt(std.f32.max(0.01, dist * dist - (high - aim.y) * (high - aim.y)))
+    let eye = vec(flat * std.f32.sin(a), high, flat * std.f32.cos(a))
+    View {
+        eye, aim, focal: channel(5, t), focus: aim.sub(eye).length() - channel(6, t), lens: channel(7, t)
+        dx: channel(8, t), dy: channel(9, t), wood: channel(10, t)
+    }
+}
+
+/// Canvas points (960 x 540) of a place in the scene.
+priv fn View.point(v: View, p: bloodshot.V3) -> (f32, f32) {
+    let f = v.aim.sub(v.eye).unit()
+    let r = f.cross(vec(0.0, 1.0, 0.0)).unit()
+    let up = r.cross(f)
+    let d = p.sub(v.eye)
+    let z = std.f32.max(d.dot(f), 0.05)
+    (480.0 + 0.5 * (v.dx + v.focal * d.dot(r) / z), 270.0 + 0.5 * (v.dy - v.focal * d.dot(up) / z))
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────────
+
+priv const BOLD: u8 = 16u8
+priv const MEDIUM: u8 = 17u8
+priv const PAPER: ui.Color = ui.Color.srgb(243u8, 234u8, 214u8, 1.0)
+priv const STONE: ui.Color = ui.Color.srgb(168u8, 158u8, 140u8, 1.0)
+priv const WARM: ui.Color = ui.Color.srgb(255u8, 178u8, 92u8, 1.0)
+priv const FRESH: ui.Color = ui.Color.srgb(140u8, 220u8, 236u8, 1.0)
+priv const NIGHT: ui.Color = ui.Color.srgb(10u8, 10u8, 11u8, 1.0)
+
+/// Width of a line of OpenMono: every letter takes six tenths of the type size.
+priv fn wide(letters: u64, size: f32) -> f32 { letters.to_f32() * 0.6 * size }
+
+priv const WEEKDAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+]
+
+/// Day of the month, month (0..11) and year for a number of days since 1 January 1970.
+priv fn calendar(epoch_day: u64) -> (u64, u64, u64) {
+    let z = epoch_day + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    (doy - (153 * mp + 2) / 5 + 1, month, yoe + era * 400 + if month < 2 { 1 } else { 0 })
+}
+
+priv fn short_date(epoch_day: u64) -> str {
+    let (day, _month, _year) = calendar(epoch_day)
+    "${WEEKDAYS[(epoch_day + 3) % 7]} $day"
+}
+
+priv fn date_text(epoch_day: u64) -> str {
+    let (_day, month, _year) = calendar(epoch_day)
+    "${short_date(epoch_day)} ${MONTHS[month]}"
+}
+
+priv fn span_text(first: u64, last: u64) -> str {
+    let (d0, m0, y0) = calendar(first)
+    let (d1, m1, y1) = calendar(last)
+    let from = if y0 != y1 { "$d0 ${MONTHS[m0]} $y0" } else if m0 != m1 { "$d0 ${MONTHS[m0]}" } else { "$d0" }
+    "$from to $d1 ${MONTHS[m1]} $y1"
+}
+
+/// 7807 as "7,807".
+priv fn figure(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    let pad = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${figure(n / 1000)},$pad$rest"
+}
+
+// ── The film ───────────────────────────────────────────────────────────────────────────────────
+
+/// When the words of the last picture arrive.
+priv const CLOSE_AT: f32 = 16.55
+/// From here on nothing moves.
+priv const HOLD_AT: f32 = 17.9
+
+priv struct Limb {
+    name: str
+    at: bloodshot.V3
+    tufts: Vec<Ball> = []
+    grown: Vec<f32> = []
+    gone: Vec<f32> = []
+}
+
+/// A limb's name in the column beside the tree, and the place in the tree it points at.
+@derive(Copy)
+priv struct Tag { limb: u64, y: f32, right: bool, at: bloodshot.V3 }
+
+pub struct Grove {
+    priv field: bloodshot.gpu.FieldId
+    priv clock: Clock
+    priv size: Vec<f32>
+    priv first_day: u64
+    priv born: Vec<f32>
+    priv grown: Vec<f32>
+    priv gone: Vec<f32>
+    priv releases: Vec<(f32, str)>
+    priv limbs: Vec<Limb>
+    priv tags: Vec<Tag>
+    /// Middle radius and name of the busy days' rings.
+    priv rings: Vec<(f32, str)>
+    priv repo: str
+    priv totals: Vec<(str, str)>
+    priv news: str
+}
+
+/// Which exposure of the frame's shutter this is, 0..7, so a still scene gives a still picture.
+priv fn tap_of(sample: bloodshot.Sample, spec: bloodshot.CanvasSpec) -> f32 {
+    let n = spec.shutter_samples.to_u64()
+    if n <= 1 { return 0.0 }
+    let base = bloodshot.frame_to_ns(sample.frame, spec.fps).to_f64()
+    let open = bloodshot.frame_step_ns(spec.fps).to_f64() * spec.shutter_deg.to_f64() / 360.0
+    let k = (sample.t_ns.to_f64() - base + 0.5 * open) / open * n.to_f64()
+    std.num.clamp<f32>(k.to_f32(), 0.0, n.to_f32() - 0.5)
+}
+
+/// Only the largest limbs carry a name.
+priv const NAMED: u64 = 5
+priv const TAG_GAP: f32 = 46.0
+priv const TAG_LEFT: f32 = 176.0
+priv const TAG_RIGHT: f32 = 784.0
+
+/// Names beside the tree: each on the side of its limb, next to that limb's outermost foliage. A
+/// limb in the middle is named at its top.
+priv fn place_tags(limbs: Vec<Limb>, view: View) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    let ahead = view.aim.sub(view.eye).unit()
+    let across = ahead.cross(vec(0.0, 1.0, 0.0)).unit()
+    let over = across.cross(ahead)
+    for right in [false, true] {
+        let column = if right { TAG_RIGHT } else { TAG_LEFT }
+        let outward = across.mul(if right { 0.75 } else { -0.75 })
+        let rows: Vec<(f32, u64, bloodshot.V3)> = []
+        for i in 0..std.num.min<u64>(limbs.len(), NAMED) {
+            let (x, _y) = view.point(limbs[i].at)
+            let middle = (x - 480.0).abs() < 50.0
+            if (middle || x >= 480.0) != right { continue }
+            let best = limbs[i].at
+            let least: f32 = 1.0e9
+            let height: f32 = 0.0
+            for q in limbs[i].tufts {
+                let edge = q.at.add(if middle { over.mul(0.72 * q.r).add(outward.mul(0.6 * q.r)) } else { outward.mul(q.r) })
+                let (tx, ty) = view.point(edge)
+                let gap = if middle { ty + 0.1 * (tx - column).abs() } else { (tx - column).abs() }
+                if gap < least {
+                    least = gap
+                    best = edge
+                    height = ty
+                }
+            }
+            rows.push((height, i, best))
+        }
+        rows.sort_by { a, b => ascending(a.0, b.0) }
+        let y: f32 = if right { 40.0 } else { 112.0 }
+        for k in 0..rows.len() {
+            let below = (rows.len() - 1 - k).to_f32() * TAG_GAP
+            y = std.num.clamp<f32>(rows[k].0 - 9.0, y, 392.0 - below)
+            out.push(Tag { limb: rows[k].1, y: std.f32.round(y), right, at: rows[k].2 })
+            y += TAG_GAP
+        }
+    }
+    out
+}
+
+impl bloodshot.Painter for Grove {
+    fn draw(r: Grove, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let view = view_at(t)
+        let day = r.clock.day(t)
+        let size = at_tick(r.size, t)
+        let close = soft(CLOSE_AT, CLOSE_AT + 0.7, t)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let params = bloodshot.gpu.CustomParams.zero()
+                .vec4(0, view.eye.x, view.eye.y, view.eye.z, view.aim.x)
+                .vec4(4, view.aim.y, view.aim.z, view.focal, view.focus)
+                .vec4(8, view.lens, view.dx, view.dy, day.to_f32())
+                .vec4(12, std.f32.floor(tap_of(sample, stage.output)) + 0.5 - 0.3 * close, view.wood, size, 1.0 + 0.5 * soft(16.4, 17.9, t))
+            stage.shader(stage.canvas, r.field.stamp(params), t, 1.0)
+            stage.plate_ground_full(NIGHT)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                pyramid_bloom: true, bloom_threshold: 1.1, bloom_intensity: 0.18, bloom_radius_px: 26.0
+                star_intensity: 0.0, vignette: 0.16
+            })
+
+            // Who, when, how much. Figures step twenty times a second, never within a frame.
+            let hello = soft(0.0, 0.5, t)
+            let beat = bloodshot.secs(bloodshot.frame_to_ns(sample.frame / 3 * 3, stage.output.fps))
+            let today = r.first_day + r.clock.day(beat).to_u64()
+            let enter = soft(CLOSE_AT + 0.25, CLOSE_AT + 0.85, t)
+            if enter > 0.004 {
+                let loose = stage.glide_clock().window_loose(sample.t_ns, bloodshot.sec((CLOSE_AT + 0.25).to_f64()), bloodshot.ms(600))
+                bloodshot.draw_masked_rise(mut v, mut stage, "span", span_text(r.first_day, today), bloodshot.MaskedRiseSpec {
+                    x: 40.0, y: 28.0, size_pt: 14.0, face: BOLD, ink: STONE, progress: enter, lift_pt: 12.0, loose
+                })
+                bloodshot.draw_masked_rise(mut v, mut stage, "title", r.repo.clone(), bloodshot.MaskedRiseSpec {
+                    x: 40.0, y: 46.0, size_pt: 26.0, face: BOLD, ink: PAPER, progress: enter, lift_pt: 20.0, loose
+                })
+            }
+            let files = passed(r.grown, beat) - passed(r.gone, beat)
+            let commits = passed(r.born, beat)
+            let count = hello * (1.0 - soft(CLOSE_AT, CLOSE_AT + 0.25, t))
+            if count > 0.004 {
+                bloodshot.draw_text(mut v, mut stage, "who", r.repo.clone(), bloodshot.TextSpec {
+                    x: 40.0, y: 28.0, size_pt: 14.0, face: BOLD, ink: bloodshot.with_alpha(WARM, count)
+                })
+                bloodshot.draw_text(mut v, mut stage, "when", date_text(today), bloodshot.TextSpec {
+                    x: 40.0, y: 46.0, size_pt: 26.0, face: BOLD, ink: bloodshot.with_alpha(PAPER, count)
+                })
+                let quiet = bloodshot.with_alpha(STONE, count)
+                let loud = bloodshot.with_alpha(PAPER, count)
+                bloodshot.draw_text(mut v, mut stage, "files_l", "files", bloodshot.TextSpec { x: 40.0, y: 86.0, size_pt: 14.0, face: MEDIUM, ink: quiet })
+                bloodshot.draw_text(mut v, mut stage, "files_n", figure(files), bloodshot.TextSpec { x: 116.0, y: 86.0, size_pt: 14.0, face: BOLD, ink: loud })
+                bloodshot.draw_text(mut v, mut stage, "commits_l", "commits", bloodshot.TextSpec { x: 40.0, y: 104.0, size_pt: 14.0, face: MEDIUM, ink: quiet })
+                bloodshot.draw_text(mut v, mut stage, "commits_n", figure(commits), bloodshot.TextSpec { x: 116.0, y: 104.0, size_pt: 14.0, face: BOLD, ink: loud })
+            }
+            let news = soft(BURST_AT, BURST_AT + 0.3, t) * (1.0 - soft(STREAM_FROM - 0.1, STREAM_FROM + 0.4, t))
+            if news > 0.004 {
+                bloodshot.draw_text(mut v, mut stage, "news", r.news.clone(), bloodshot.TextSpec {
+                    x: 40.0, y: 130.0, size_pt: 14.0, face: BOLD, ink: bloodshot.with_alpha(FRESH, news)
+                })
+            }
+
+            // Releases pile up on the right, the newest one bright.
+            let first = if r.releases.len() > 10 { r.releases.len() - 10 } else { 0 }
+            let leave = 1.0 - soft(CLOSE_AT, CLOSE_AT + 0.25, t)
+            for i in first..r.releases.len() {
+                let since = t - r.releases[i].0
+                if since < 0.0 { continue }
+                let cool = 1.0 - std.f32.exp(0.0 - since / 0.9)
+                let a = soft(0.0, 0.2, since) * leave
+                if a <= 0.004 { continue }
+                if i == first {
+                    bloodshot.draw_text(mut v, mut stage, "releases", "releases", bloodshot.TextSpec {
+                        x: 920.0 - wide(8, 14.0), y: 30.0, size_pt: 14.0, face: MEDIUM, ink: bloodshot.with_alpha(STONE, a)
+                    })
+                }
+                let name = r.releases[i].1.clone()
+                bloodshot.draw_text(mut v, mut stage, "release$i", name, bloodshot.TextSpec {
+                    x: 920.0 - wide(name.len(), 14.0), y: 48.0 + 18.0 * (i - first).to_f32(), size_pt: 14.0, face: BOLD
+                    ink: bloodshot.with_alpha(bloodshot.mix_color(WARM, STONE, cool), a)
+                })
+            }
+
+            // The limbs' names, while the picture is calm.
+            let named = soft(CLOSE_AT + 0.4, CLOSE_AT + 1.0, t)
+            if named > 0.004 {
+                let pen = ui.canvas.StrokeStyle { width: 0.75, ink: bloodshot.with_alpha(PAPER, 0.55 * named) }
+                let lines: Vec<(ui.canvas.Pt, ui.canvas.Pt)> = []
+                for g in r.tags {
+                    let limb = r.limbs[g.limb]
+                    let (px, py) = view.point(g.at.mul(size))
+                    let y = g.y + 9.0
+                    let x0 = if g.right { TAG_RIGHT - 6.0 } else { TAG_LEFT + 6.0 }
+                    let elbow = if g.right { TAG_RIGHT - 30.0 } else { TAG_LEFT + 30.0 }
+                    // The line leaves the leaf and reaches the name.
+                    let first = ui.clamp01(named / 0.7)
+                    lines.push((ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + (elbow - px) * first, py + (y - py) * first)))
+                    if named > 0.7 {
+                        lines.push((ui.canvas.Pt.new(elbow, y), ui.canvas.Pt.new(elbow + (x0 - elbow) * (named - 0.7) / 0.3, y)))
+                    }
+                    let live = passed(limb.grown, beat) - passed(limb.gone, beat)
+                    let note = "${figure(live)} files"
+                    let nx = if g.right { TAG_RIGHT } else { TAG_LEFT - wide(limb.name.len(), 14.0) }
+                    let cx = if g.right { TAG_RIGHT } else { TAG_LEFT - wide(note.len(), 12.0) }
+                    bloodshot.draw_text(mut v, mut stage, "limb${g.limb}", limb.name.clone(), bloodshot.TextSpec {
+                        x: nx, y: g.y, size_pt: 14.0, face: BOLD, ink: bloodshot.with_alpha(PAPER, named)
+                    })
+                    bloodshot.draw_text(mut v, mut stage, "size${g.limb}", note, bloodshot.TextSpec {
+                        x: cx, y: g.y + 17.0, size_pt: 12.0, face: MEDIUM, ink: bloodshot.with_alpha(STONE, named)
+                    })
+                }
+                v.canvas("leaders", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => for l in lines { c.line(l.0, l.1, pen) } })
+            }
+
+            // The days' names on the front of their rings.
+            let dated = soft(CLOSE_AT + 0.7, CLOSE_AT + 1.2, t)
+            if dated > 0.004 {
+                // They stand still while the camera takes its last few pixels.
+                let rest = view_at(HOLD_AT)
+                // From the rim inward, so the last day always has its name.
+                let below: f32 = 1.0e9
+                for k in 0..r.rings.len() {
+                    let i = r.rings.len() - 1 - k
+                    let (x, y) = rest.point(vec(0.0, 0.0, r.rings[i].0))
+                    if below - y < 14.5 { continue }
+                    below = y
+                    let w = wide(r.rings[i].1.len(), 12.0)
+                    let left = std.f32.round(x - 0.5 * w)
+                    let top = std.f32.round(y - 7.5)
+                    bloodshot.draw_panel(mut v, "ring_p$i", ui.Rect.new(left - 4.0, top + 1.0, w + 8.0, 13.0), bloodshot.PanelSpec {
+                        fill: bloodshot.with_alpha(NIGHT, 0.86 * dated)
+                    })
+                    bloodshot.draw_text(mut v, mut stage, "ring$i", r.rings[i].1.clone(), bloodshot.TextSpec {
+                        x: left, y: top, size_pt: 12.0, face: MEDIUM, ink: bloodshot.with_alpha(PAPER, 0.92 * dated)
+                    })
+                }
+            }
+
+            // The totals, in the lower corners.
+            let slot: f32 = 0.0
+            for s in r.totals { slot = std.f32.max(slot, wide(s.0.len(), 26.0)) }
+            for i in 0..r.totals.len() {
+                let rise = soft(CLOSE_AT + 0.1 + 0.07 * i.to_f32(), CLOSE_AT + 0.7 + 0.07 * i.to_f32(), t)
+                if rise <= 0.004 { continue }
+                let edge = if i < 3 { 40.0 + slot } else { 848.0 }
+                let y = 424.0 + 30.0 * (i % 3).to_f32()
+                let from = bloodshot.sec((CLOSE_AT + 0.1 + 0.07 * i.to_f32()).to_f64())
+                let loose = stage.glide_clock().window_loose(sample.t_ns, from, bloodshot.ms(600))
+                bloodshot.draw_masked_rise(mut v, mut stage, "sum$i", r.totals[i].0.clone(), bloodshot.MaskedRiseSpec {
+                    x: edge - wide(r.totals[i].0.len(), 26.0), y, size_pt: 26.0, face: BOLD, ink: WARM
+                    progress: rise, lift_pt: 9.0, loose
+                })
+                bloodshot.draw_text(mut v, mut stage, "sum_l$i", r.totals[i].1.clone(), bloodshot.TextSpec {
+                    x: edge + 9.0, y: y + 13.0, size_pt: 13.0, face: MEDIUM, ink: bloodshot.with_alpha(STONE, rise)
+                })
+            }
+        }
+    }
+}
+
+// ── Controls and entry point ───────────────────────────────────────────────────────────────────
+
+priv struct Settings { history: str, fonts: str, look: Vec<f32> }
+
+priv fn knob(mut p: bloodshot.FilmParams, name: str, initial: f64, max: f64) -> f32 fails { bloodshot.Error } {
+    p.float(bloodshot.FloatParam { name: name.clone(), domain: .Look, initial, min: 0.0, max })?.to_f32()
+}
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let history = p.text(bloodshot.TextParam { name: "history", initial: "$HOME/history.txt", max_bytes: 1000 })?
+    let fonts = p.text(bloodshot.TextParam { name: "fonts", initial: "$HOME/fonts", max_bytes: 1000 })?
+    let look: Vec<f32> = [
+        knob(mut p, "thin", 0.55, 2.0)?
+        knob(mut p, "strand", 0.12, 8.0)?
+        knob(mut p, "leaf", 0.09, 8.0)?
+        knob(mut p, "hit", 0.9, 20.0)?
+        knob(mut p, "light", 2.2, 20.0)?
+        knob(mut p, "gold", 0.36, 20.0)?
+        knob(mut p, "mark", 0.24, 8.0)?
+        knob(mut p, "ring", 0.30, 8.0)?
+        knob(mut p, "ground", 0.10, 8.0)?
+        knob(mut p, "exposure", 1.0, 16.0)?
+        knob(mut p, "fresh", 0.28, 4.0)?
+    ]
+    Settings { history, fonts, look }
+}
+
+/// Read the history, plant the tree, write its sound to `wav` and hand over the film.
+priv fn film(set: Settings, wav: str) -> bloodshot.Scene<Grove> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let bytes = try { std.sys.Fs.read(set.history)? } catch {
+        std.sys.IoError { .. } => fail bloodshot.err(bloodshot.ErrorKind.Io, "cannot read the history file ${set.history}; pass --set history=/path/to/history.txt --set fonts=/path/to/fonts")
+    }
+    let h = parse_history(bytes)?
+    let burst: u64 = 0
+    for i in 0..h.log.len() { if h.log[i].added > h.log[burst].added { burst = i } }
+    let clock = Clock.run(h, burst)
+    let wood = plant(h)
+    let strands: Vec<f32> = []
+    let length: Vec<f32> = []
+    for path in 0..h.paths.len() { length.push(strand(wood, h, path, mut strands)) }
+    let score = compose(h, clock, burst, length)
+    let fields = bloodshot.gpu.FieldTable {}
+    let field = fields.add(bloodshot.gpu.FieldSpec {
+        width: 1920u32, height: 4320u32, input: pack(h, score, clock, move strands)?, view_input: set.look.clone()
+        bake: LIGHT_MSL, view: VIEW_MSL, entry: "blood_tree_view"
+    })?
+
+    // The limbs and the files they carry.
+    let limbs: Vec<Limb> = []
+    let rank: Vec<u64> = Vec.filled(h.tree.len(), h.tree.len())
+    for i in 0..wood.limbs.len() {
+        let f = wood.limbs[i]
+        rank[f] = i
+        let tufts: Vec<Ball> = []
+        for q in wood.tufts { if q.0 == f { tufts.push(q.1) } }
+        limbs.push(Limb { name: h.tree[f].name.clone(), at: wood.centre[f], tufts })
+    }
+    let size = stature(score)
+    bloodshot.write_wav_i16(wav, sing(h, score, clock, wood, rank, size, burst).master_clean(-17.0, -1.5))?
+    for l in score.lives {
+        let f = top_of(h, h.paths[l.path].folder)
+        if f == 0 { continue }
+        limbs[rank[f]].grown.push(l.leaf)
+        if l.death < NEVER { limbs[rank[f]].gone.push(l.death) }
+    }
+    for i in 0..limbs.len() {
+        limbs[i].grown.sort_by { a, b => ascending(a, b) }
+        limbs[i].gone.sort_by { a, b => ascending(a, b) }
+    }
+
+    let first_day = (clock.midnight / 86400.0).to_u64()
+    let days = clock.of(h.log[h.log.len() - 1].at).to_u64() + 1
+    let rings: Vec<(f32, str)> = []
+    for d in 0..days {
+        let band = score.rings[d + 1] - score.rings[d]
+        if band > 0.12 { rings.push((score.rings[d] + 0.5 * band, short_date(first_day + d))) }
+    }
+    let releases: Vec<(f32, str)> = []
+    for i in 0..h.releases.len() { releases.push((score.releases[i].start, h.releases[i].name.clone())) }
+    let totals: Vec<(str, str)> = [
+        (figure(h.commits), "commits"), (figure(h.files), "files"), (figure(h.folders), "folders")
+        (figure(h.authors), "authors"), (figure(h.releases.len()), "releases"), (figure(days), "days")
+    ]
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Seed")
+    seq.seek(bloodshot.sec(BURST_AT.to_f64()))
+    let _ = seq.beat("Burst")
+    seq.seek(bloodshot.sec(STREAM_FROM.to_f64()))
+    let _ = seq.beat("Stream")
+    seq.seek(bloodshot.sec(17.5))
+    let _ = seq.beat("Hold")
+    seq.seek(bloodshot.ms(LENGTH_MS))
+    let tags = place_tags(limbs, view_at(HOLD_AT))
+    bloodshot.Scene<Grove> {
+        title: "Blood Tree", duration_ns: bloodshot.ms(LENGTH_MS), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        fields: move fields
+        fonts: [
+            bloodshot.FontSpec { slot: BOLD, spec: "${set.fonts}/OpenMono-Bold.ttf", weight: 3u8 }
+            bloodshot.FontSpec { slot: MEDIUM, spec: "${set.fonts}/OpenMono-Medium.ttf", weight: 1u8 }
+        ]
+        holds: [bloodshot.Span.new(bloodshot.ms(17_500), bloodshot.ms(LENGTH_MS))]
+        audio: [bloodshot.AudioClip.single(wav)]
+        rig: Grove {
+            field, size, clock: move clock, first_day, born: score.born.clone(), grown: score.grown.clone()
+            gone: score.gone.clone(), releases: move releases, limbs: move limbs, tags: move tags, rings: move rings
+            repo: h.repo.clone()
+            totals: move totals, news: "one commit, ${figure(h.log[burst].added)} new files"
+        }
+    }
+}
+
+/// Run the film with explicit CLI arguments.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let settings = controls(mut params)?
+        match params.finish()? {
+            .Some(opts) => {
+                let folder = std.sys.temp_dir()
+                let (pid, nonce) = std.sys.Fs.temp_seed("blood_tree")
+                let wav = std.path.join_in(std.path.host_flavor(), folder, "bloodshot-blood-tree-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                bloodshot.run_scene_cli(film(settings, wav)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Blood Tree: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
