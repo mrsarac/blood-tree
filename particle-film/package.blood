@@ -1,0 +1,6 @@
+Package {
+    name: "particle_film"
+    version: "0.1.0"
+    entry: "particle_film.main"
+    deps: [Dep { name: "text.font", source: .Blood }]
+}

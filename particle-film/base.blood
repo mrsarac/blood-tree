@@ -1,0 +1,36 @@
+//! Shared constants and small types. `canvas.blood` and `type.blood` come from blood-tracking
+//! by eSaadster (MIT), which ports ff-tracking by Mustafa Saraç; the rest of this package is new.
+namespace particle_film
+
+pub const FPS: u64 = 30
+pub const SECONDS: u64 = 15
+pub const TOTAL_FRAMES: u64 = 450
+pub const W: u64 = 1920
+pub const H: u64 = 1080
+pub const MONO_ADV: f32 = 0.6
+
+@derive(Copy)
+pub struct P { pub x: f32, pub y: f32 }
+
+@derive(Copy)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Deterministic noise in 0..1.
+pub fn rnd(a: u32, b: u32) -> f32 {
+    let h: u32 = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77) ^ 0x27d4_eb2f
+    h ^= h >> 15
+    h = h.wrapping_mul(0x2C1B_3C6D)
+    h ^= h >> 12
+    h = h.wrapping_mul(0x297A_2D39)
+    h ^= h >> 15
+    h.to_f32() / 4294967296.0
+}

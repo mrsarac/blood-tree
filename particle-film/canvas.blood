@@ -1,0 +1,241 @@
+//! A small antialiased painter over two byte planes.
+//!
+//! The flat pass only has grays and pure red, so red and green (= blue) describe it fully.
+//! The lens overlay uses the same planes as coverage and share of red.
+namespace particle_film
+
+@derive(Copy)
+pub struct Ink { pub r: f32, pub g: f32 }
+
+pub fn gray(v: f32) -> Ink { Ink { r: v, g: v } }
+
+pub const RED: Ink = Ink { r: 255.0, g: 0.0 }
+
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    /// Pixels per logical unit.
+    pub scale: f32
+    pub r: Vec<u8>
+    pub g: Vec<u8>
+}
+
+pub fn Canvas.new(w: u64, h: u64, scale: f32) -> Canvas {
+    Canvas { w: w, h: h, scale: scale, r: Vec.filled(w * h, 0), g: Vec.filled(w * h, 0) }
+}
+
+pub fn Canvas.wipe(mut c: Canvas) {
+    let n = c.w * c.h
+    c.r = Vec.filled(n, 0)
+    c.g = Vec.filled(n, 0)
+}
+
+@inline
+fn mix_u8(old: u8, to: f32, a: f32) -> u8 {
+    let o = old.to_f32()
+    (o + (to - o) * a + 0.5).to_u8()
+}
+
+/// `c` becomes `c` with `top` over it at opacity `a`; both have the same size.
+pub fn Canvas.fade_in(mut c: Canvas, top: Canvas, a: f32) {
+    for i in 0..c.r.len() {
+        c.r[i] = mix_u8(c.r[i], top.r[i].to_f32(), a)
+        c.g[i] = mix_u8(c.g[i], top.g[i].to_f32(), a)
+    }
+}
+
+/// Paint `ink` where `cov` (called with pixel centers) covers, inside a pixel box.
+@inline
+fn paint(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, ink: Ink, cov: (f32, f32) -> f32) {
+    let xa = x0.floor().max(0.0).to_u64()
+    let ya = y0.floor().max(0.0).to_u64()
+    let xb = std.num.min(x1.ceil().max(0.0).to_u64(), c.w)
+    let yb = std.num.min(y1.ceil().max(0.0).to_u64(), c.h)
+    for y in ya..yb {
+        let row = y * c.w
+        for x in xa..xb {
+            let a = cov(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            if a > 0.0 {
+                c.r[row + x] = mix_u8(c.r[row + x], ink.r, a)
+                c.g[row + x] = mix_u8(c.g[row + x], ink.g, a)
+            }
+        }
+    }
+}
+
+/// Share of the pixel around `p` between `a` and `b` on one axis.
+@inline
+fn span_cov(p: f32, a: f32, b: f32) -> f32 {
+    ((p + 0.5).min(b) - (p - 0.5).max(a)).clamp(0.0, 1.0)
+}
+
+/// Coverage of a box with corner radius `rad`, in pixels.
+@inline
+fn box_cov(px: f32, py: f32, b: Rect, rad: f32) -> f32 {
+    if b.w <= 0.0 || b.h <= 0.0 { return 0.0 }
+    if rad <= 0.0 { return span_cov(px, b.x, b.x + b.w) * span_cov(py, b.y, b.y + b.h) }
+    let qx = (px - b.x - b.w * 0.5).abs() - b.w * 0.5 + rad
+    let qy = (py - b.y - b.h * 0.5).abs() - b.h * 0.5 + rad
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+fn grown(r: Rect, by: f32) -> Rect {
+    Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by }
+}
+
+fn scaled(c: Canvas, r: Rect) -> Rect {
+    let k = c.scale
+    Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k }
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, rad: f32, ink: Ink) {
+    let b = scaled(c, r)
+    let k = rad * c.scale
+    paint(mut c, b.x - 1.0, b.y - 1.0, b.x + b.w + 1.0, b.y + b.h + 1.0, ink, { x, y => box_cov(x, y, b, k) })
+}
+
+pub fn Canvas.stroke_rect(mut c: Canvas, r: Rect, rad: f32, width: f32, ink: Ink) {
+    let hw = width * 0.5 * c.scale
+    let b = scaled(c, r)
+    let k = rad * c.scale
+    let outer = grown(b, hw)
+    let inner = grown(b, -hw)
+    let ro: f32 = if k > 0.0 { k + hw } else { 0.0 }
+    let ri = (k - hw).max(0.0)
+    let bottom = outer.y + outer.h + 1.0
+    let right = outer.x + outer.w + 1.0
+    paint(mut c, outer.x - 1.0, outer.y - 1.0, right, bottom, ink, { x, y =>
+        box_cov(x, y, outer, ro) - box_cov(x, y, inner, ri)
+    })
+}
+
+pub fn Canvas.disc(mut c: Canvas, at: P, radius: f32, ink: Ink) {
+    let k = c.scale
+    let cx = at.x * k
+    let cy = at.y * k
+    let r = radius * k
+    let e = r + 1.0
+    paint(mut c, cx - e, cy - e, cx + e, cy + e, ink, { x, y =>
+        let d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt()
+        (r - d + 0.5).clamp(0.0, 1.0)
+    })
+}
+
+pub fn Canvas.ring(mut c: Canvas, at: P, radius: f32, width: f32, ink: Ink) {
+    let k = c.scale
+    let cx = at.x * k
+    let cy = at.y * k
+    let r = radius * k
+    let hw = width * 0.5 * k
+    let e = r + hw + 1.0
+    paint(mut c, cx - e, cy - e, cx + e, cy + e, ink, { x, y =>
+        let d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt()
+        (hw - (d - r).abs() + 0.5).clamp(0.0, 1.0)
+    })
+}
+
+/// Coverage of the segment `a`..`b` with half width `hw`; `ext` lengthens it at `b`.
+@inline
+fn seg_cov(x: f32, y: f32, a: P, b: P, hw: f32, ext: f32) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = (dx * dx + dy * dy).sqrt().max(0.001)
+    let t = ((x - a.x) * dx + (y - a.y) * dy) / len
+    let n = ((x - a.x) * dy - (y - a.y) * dx) / len
+    span_cov(t, 0.0, len + ext) * span_cov(n, -hw, hw)
+}
+
+/// Draws a line with flat ends, row by row so long lines stay cheap.
+pub fn Canvas.line(mut c: Canvas, from_: P, to: P, width: f32, ink: Ink, opacity: f32) {
+    let k = c.scale
+    let a = P { x: from_.x * k, y: from_.y * k }
+    let b = P { x: to.x * k, y: to.y * k }
+    let hw = width * 0.5 * k
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let reach = hw + 2.0
+    let ya = (a.y.min(b.y) - reach).max(0.0).to_u64()
+    let yb = std.num.min((a.y.max(b.y) + reach).max(0.0).to_u64() + 1, c.h)
+    // Horizontal reach of the band around the line on one row.
+    let slope: f32 = if dy.abs() > 0.001 { dx / dy } else { 1.0e6 }
+    let half = reach * (1.0 + slope * slope).sqrt() + slope.abs()
+    for y in ya..yb {
+        let mid = a.x + (y.to_f32() + 0.5 - a.y) * slope
+        let lo = (mid - half).max(a.x.min(b.x) - reach)
+        let hi = (mid + half).min(a.x.max(b.x) + reach)
+        if hi <= 0.0 || lo >= hi { continue }
+        let fy = y.to_f32()
+        paint(mut c, lo, fy, hi, fy + 1.0, ink, { x, py => seg_cov(x, py, a, b, hw, 0.0) * opacity })
+    }
+}
+
+/// Two segments joined with a sharp corner at `mid`.
+pub fn Canvas.corner(mut c: Canvas, a: P, mid: P, b: P, width: f32, ink: Ink) {
+    let hw = width * 0.5
+    let x0 = a.x.min(b.x).min(mid.x) - 3.0
+    let y0 = a.y.min(b.y).min(mid.y) - 3.0
+    let x1 = a.x.max(b.x).max(mid.x) + 3.0
+    let y1 = a.y.max(b.y).max(mid.y) + 3.0
+    paint(mut c, x0, y0, x1, y1, ink, { x, y =>
+        seg_cov(x, y, a, mid, hw, hw).max(seg_cov(x, y, b, mid, hw, hw))
+    })
+}
+
+fn seg_dist(x: f32, y: f32, a: P, b: P) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t = (((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0)
+    let ex = x - a.x - dx * t
+    let ey = y - a.y - dy * t
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Two segments with round ends and a round join.
+pub fn Canvas.round_corner(mut c: Canvas, a0: P, m0: P, b0: P, width: f32, ink: Ink) {
+    let k = c.scale
+    let a = P { x: a0.x * k, y: a0.y * k }
+    let m = P { x: m0.x * k, y: m0.y * k }
+    let b = P { x: b0.x * k, y: b0.y * k }
+    let hw = width * 0.5 * k
+    let e = hw + 1.0
+    let x0 = a.x.min(b.x).min(m.x) - e
+    let y0 = a.y.min(b.y).min(m.y) - e
+    let x1 = a.x.max(b.x).max(m.x) + e
+    let y1 = a.y.max(b.y).max(m.y) + e
+    paint(mut c, x0, y0, x1, y1, ink, { x, y =>
+        (hw + 0.5 - seg_dist(x, y, a, m).min(seg_dist(x, y, m, b))).clamp(0.0, 1.0)
+    })
+}
+
+/// Diagonal stripes, `stripe` wide every 7 units. White stripes invert what is under them.
+pub fn Canvas.hatch(mut c: Canvas, r: Rect, stripe: f32, red: bool) {
+    let b = scaled(c, r)
+    let k = c.scale
+    let xa = b.x.floor().max(0.0).to_u64()
+    let ya = b.y.floor().max(0.0).to_u64()
+    let xb = std.num.min((b.x + b.w).ceil().max(0.0).to_u64(), c.w)
+    let yb = std.num.min((b.y + b.h).ceil().max(0.0).to_u64(), c.h)
+    let period = 7.0 * k
+    for y in ya..yb {
+        for x in xa..xb {
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let u = (fx + fy) * 0.70710678
+            let m = u - (u / period).floor() * period
+            let on = (span_cov(m, 0.0, stripe * k) + span_cov(m, period, period + stripe * k)).min(1.0)
+            let a = on * box_cov(fx, fy, b, 0.0)
+            if a <= 0.0 { continue }
+            let i = y * c.w + x
+            if red {
+                c.r[i] = mix_u8(c.r[i], 255.0, a)
+                c.g[i] = mix_u8(c.g[i], 0.0, a)
+            } else {
+                c.r[i] = mix_u8(c.r[i], 255.0 - c.r[i].to_f32(), a)
+                c.g[i] = mix_u8(c.g[i], 255.0 - c.g[i].to_f32(), a)
+            }
+        }
+    }
+}

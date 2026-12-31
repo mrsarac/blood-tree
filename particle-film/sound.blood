@@ -1,0 +1,350 @@
+//! The sound track, written from the same clock as the picture and synthesized from scratch:
+//! a pad, a pen scratch that follows the comet, a riser into the orb, glass plucks that speed up
+//! into the words, a bell, and a soft burst. No samples.
+//! The filters, mixer, loudness meter and WAV writer are ported from sound.blood of
+//! eSaadster/blood-tracking (MIT).
+namespace particle_film
+
+const SR: f64 = 48000.0
+const TARGET_LUFS: f64 = -14.0
+const TURN: f64 = 6.283185307179586
+
+pub struct Mix { pub l: Vec<f64>, pub r: Vec<f64> }
+
+@derive(Copy)
+struct Rng { state: u64 }
+
+/// SplitMix64.
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    let z = r.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    z ^ (z >> 31)
+}
+
+fn Rng.uniform(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * ((r.next() >> 11).to_f64() / 9007199254740992.0)
+}
+
+fn Rng.normal(mut r: Rng) -> f64 {
+    let u = r.uniform(0.0, 1.0).max(1.0e-300)
+    let v = r.uniform(0.0, 1.0)
+    (-2.0 * u.ln()).sqrt() * (TURN * v).cos()
+}
+
+fn noise(mut r: Rng, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.normal()) }
+    out
+}
+
+@derive(Copy)
+struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+fn Biquad.run(q: Biquad, mut x: Vec<f64>) {
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        let y = q.b0 * v + s1
+        s1 = q.b1 * v - q.a1 * y + s2
+        s2 = q.b2 * v - q.a2 * y
+        x[i] = y
+    }
+}
+
+/// Second order Butterworth high-pass.
+fn high(mut x: Vec<f64>, cutoff: f64) {
+    let w = TURN * cutoff / SR
+    let c = w.cos()
+    let alpha = w.sin() * 0.7071067811865476
+    let a0 = 1.0 + alpha
+    let b = (1.0 + c) / 2.0 / a0
+    Biquad { b0: b, b1: -2.0 * b, b2: b, a1: -2.0 * c / a0, a2: (1.0 - alpha) / a0 }.run(mut x)
+}
+
+/// Band-pass from a second order Butterworth prototype: two pole pairs, unity in the middle.
+fn band(mut x: Vec<f64>, lo: f64, hi: f64) {
+    let k = 2.0 * SR
+    let wa = k * (TURN / 2.0 * lo / SR).tan()
+    let wb = k * (TURN / 2.0 * hi / SR).tan()
+    let w02 = wa * wb
+    let pr = (wa - wb) * 0.5 * 0.7071067811865476
+    let pi = 0.0 - pr
+    // Roots of s^2 - 2ps + w0^2: p +- sqrt(p^2 - w0^2), in complex numbers.
+    let dr = pr * pr - pi * pi - w02
+    let di = 2.0 * pr * pi
+    let size = (dr * dr + di * di).sqrt()
+    let qr = ((size + dr) * 0.5).max(0.0).sqrt()
+    let qi = ((size - dr) * 0.5).max(0.0).sqrt() * (if di < 0.0 { -1.0 } else { 1.0 })
+    let mid = 2.0 * (w02.sqrt() / k).atan()
+    band_pair(mut x, k, pr + qr, pi + qi, mid)
+    band_pair(mut x, k, pr - qr, pi - qi, mid)
+}
+
+fn band_pair(mut x: Vec<f64>, k: f64, sr: f64, si: f64, mid: f64) {
+    // Bilinear transform z = (k + s) / (k - s).
+    let den = (k - sr) * (k - sr) + si * si
+    let zr = ((k + sr) * (k - sr) - si * si) / den
+    let zi = 2.0 * k * si / den
+    let a1 = -2.0 * zr
+    let a2 = zr * zr + zi * zi
+    // |H| at the middle of the band for the zeros 1 - z^-2.
+    let c1 = mid.cos()
+    let s1 = mid.sin()
+    let c2 = (2.0 * mid).cos()
+    let s2 = (2.0 * mid).sin()
+    let top = ((1.0 - c2) * (1.0 - c2) + s2 * s2).sqrt()
+    let re = 1.0 + a1 * c1 + a2 * c2
+    let im = a1 * s1 + a2 * s2
+    let g = (re * re + im * im).sqrt() / top
+    Biquad { b0: g, b1: 0.0, b2: -g, a1: a1, a2: a2 }.run(mut x)
+}
+
+fn env(i: u64, attack: f64, release: f64) -> f64 {
+    let t = i.to_f64() / SR
+    (t / attack).min(1.0) * (-t / release).exp()
+}
+
+fn db(v: f64) -> f64 { std.f64.pow(10.0, v / 20.0) }
+
+/// Adds a mono sound at `at` seconds; pan -1 (left) .. 1 (right), equal power.
+fn Mix.place(mut m: Mix, sound: Vec<f64>, at: f64, gain_db: f64, pan: f64) {
+    let start = (at.max(0.0) * SR).to_u64()
+    let a = (pan + 1.0) * TURN / 8.0
+    let gl = db(gain_db) * a.cos()
+    let gr = db(gain_db) * a.sin()
+    for i in 0..sound.len() {
+        if start + i >= m.l.len() { break }
+        m.l[start + i] += sound[i] * gl
+        m.r[start + i] += sound[i] * gr
+    }
+}
+
+fn seconds(frame: u64) -> f64 { frame.to_f64() / FPS.to_f64() }
+
+fn samples(secs: f64) -> u64 { (secs * SR + 0.000001).to_u64() }
+
+/// Band-passed noise sweeping up plus a rising sine.
+fn riser(secs: f64, mut rng: Rng) -> Vec<f64> {
+    let n = samples(secs)
+    let raw = noise(mut rng, n)
+    let out: Vec<f64> = []
+    let phase: f64 = 0.0
+    let part: u64 = 1200
+    let from_: u64 = 0
+    while from_ < n {
+        let p0 = from_.to_f64() / n.to_f64()
+        let centre = 500.0 + 6000.0 * p0 * p0
+        let swept = raw.clone()
+        band(mut swept, centre * 0.7, (centre * 1.4).min(20000.0))
+        for i in from_..std.num.min(n, from_ + part) {
+            let p = i.to_f64() / n.to_f64()
+            phase += 180.0 + 900.0 * p * p
+            out.push((swept[i] * 0.6 + (TURN * phase / SR).sin() * 0.25) * std.f64.pow(p, 1.5))
+        }
+        from_ += part
+    }
+    out
+}
+
+/// Integrated loudness (ITU-R BS.1770, 48 kHz): K-weighting, 400 ms blocks and both gates.
+pub fn lufs(m: Mix) -> f64 {
+    let l = m.l.clone()
+    let r = m.r.clone()
+    let shelf = Biquad { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285, a1: -1.69065929318241, a2: 0.73248077421585 }
+    let cut = Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 }
+    shelf.run(mut l)
+    cut.run(mut l)
+    shelf.run(mut r)
+    cut.run(mut r)
+    let blocks: Vec<f64> = []
+    let at: u64 = 0
+    while at + 19200 <= l.len() {
+        let sum: f64 = 0.0
+        for i in at..(at + 19200) { sum += l[i] * l[i] + r[i] * r[i] }
+        blocks.push(sum / 19200.0)
+        at += 4800
+    }
+    let quiet = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let gated = mean_above(blocks, quiet)
+    loudness(mean_above(blocks, quiet.max(gated * 0.1)))
+}
+
+fn loudness(power: f64) -> f64 { -0.691 + 10.0 * power.max(1.0e-12).log10() }
+
+fn mean_above(blocks: Vec<f64>, floor: f64) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for b in blocks { if b > floor { sum += b; n += 1.0 } }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+
+fn thump() -> Vec<f64> {
+    let out: Vec<f64> = []
+    let phase: f64 = 0.0
+    for i in 0..samples(1.4) {
+        phase += 90.0 * (-9.0 * i.to_f64() / SR).exp() + 38.0
+        out.push((TURN * phase / SR).sin() * env(i, 0.002, 0.16))
+    }
+    out
+}
+
+/// A sine bell: three inharmonic partials, fast attack, long ring.
+fn bell(f0: f64, secs: f64, ring: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..samples(secs) {
+        let t = TURN * i.to_f64() / SR
+        let v = (f0 * t).sin() + 0.45 * (f0 * 2.76 * t).sin() + 0.2 * (f0 * 5.4 * t).sin()
+        out.push(v * env(i, 0.002, ring) * 0.6)
+    }
+    out
+}
+
+/// A glass pluck with a short noise tick on top.
+fn pluck(f0: f64, mut rng: Rng) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let tick = noise(mut rng, samples(0.03))
+    high(mut tick, 3000.0)
+    for i in 0..samples(0.5) {
+        let t = TURN * i.to_f64() / SR
+        let v = (f0 * t).sin() + 0.3 * (f0 * 3.0 * t).sin()
+        let k = if i < tick.len() { tick[i] * env(i, 0.0001, 0.004) * 0.3 } else { 0.0 }
+        out.push(v * env(i, 0.002, 0.11) * 0.5 + k)
+    }
+    out
+}
+
+/// A slow pad in A minor: detuned sines, a swell and a long release.
+fn pad(mut ch: Vec<f64>, detune: f64) {
+    let freqs: [f64; 5] = [55.0, 110.0, 164.81, 220.0, 261.63]
+    let gains: [f64; 5] = [0.9, 0.6, 0.35, 0.3, 0.16]
+    for i in 0..ch.len() {
+        let t = i.to_f64() / SR
+        let swell = 0.35 + 0.65 * smooth_sec(t / 9.0) * (1.0 - smooth_sec((t - 12.6) / 0.6) * 0.85)
+        let v: f64 = 0.0
+        for k in 0..5 {
+            let f = freqs[k] * (1.0 + detune * (k.to_f64() + 1.0) * 0.0006)
+            let wob = 1.0 + 0.004 * (TURN * 0.17 * t + k.to_f64()).sin()
+            v += (TURN * f * wob * t).sin() * gains[k]
+        }
+        ch[i] += v * swell * 0.07
+    }
+}
+
+fn smooth_sec(x: f64) -> f64 {
+    let c = x.clamp(0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// How far the comet has drawn the thread at `t` seconds, same curve as the picture.
+fn head_at(t: f64) -> f64 { smooth_sec(t / 4.5) }
+
+const PENTA: [f64; 8] = [440.0, 523.25, 659.25, 783.99, 880.0, 1046.5, 1318.5, 1568.0]
+
+pub fn soundtrack() -> Mix {
+    let n = samples(seconds(TOTAL_FRAMES))
+    let m = Mix { l: Vec.filled(n, 0.0), r: Vec.filled(n, 0.0) }
+    let rng = Rng { state: 372 }
+    pad(mut m.l, -1.0)
+    pad(mut m.r, 1.0)
+    // The pen: filtered noise, loud while the head moves fast.
+    let secs: f64 = 4.6
+    let raw = noise(mut rng, samples(secs))
+    band(mut raw, 1800.0, 7000.0)
+    for i in 0..raw.len() {
+        let t = i.to_f64() / SR
+        let speed = (head_at(t + 0.02) - head_at(t)) * 50.0
+        raw[i] = raw[i] * speed.min(1.0) * (1.0 - smooth_sec((t - 4.0) / 0.6)) * 0.35
+    }
+    m.place(raw, 0.0, -9.0, 0.0)
+    // Glass notes along the thread.
+    for k in 0..7 {
+        let at = 0.6 + 0.55 * k.to_f64()
+        m.place(pluck(PENTA[(k * 3) % 8] * 0.5, mut rng), at, -16.0, rng.uniform(-0.6, 0.6))
+    }
+    // Thread into orb.
+    m.place(riser(4.4, mut rng), 4.1, -12.0, 0.0)
+    m.place(bell(220.0, 3.0, 0.9), 4.2, -17.0, -0.3)
+    // The orb falls into the words: plucks that come faster and higher.
+    let at: f64 = 8.5
+    let step: f64 = 0.45
+    let k: u64 = 0
+    while at < 12.1 {
+        m.place(pluck(PENTA[k % 8] * (if k > 7 { 2.0 } else { 1.0 }), mut rng), at, -11.0, rng.uniform(-0.8, 0.8))
+        at += step
+        step = (step * 0.88).max(0.07)
+        k += 1
+    }
+    // The words land.
+    m.place(bell(220.0, 3.0, 1.1), 12.2, -6.0, -0.2)
+    m.place(bell(329.63, 3.0, 1.0), 12.2, -8.0, 0.2)
+    m.place(bell(440.0, 3.0, 0.9), 12.23, -9.0, 0.0)
+    m.place(bell(880.0, 3.0, 0.6), 12.26, -12.0, 0.3)
+    // And break apart: a thump, a burst of air, dust.
+    m.place(thump(), 12.8, -2.0, 0.0)
+    let air = noise(mut rng, samples(2.2))
+    band(mut air, 600.0, 9000.0)
+    for i in 0..air.len() { air[i] = air[i] * env(i, 0.004, 0.45) * 0.5 }
+    m.place(air, 12.8, -8.0, 0.0)
+    for j in 0..16 {
+        let f = PENTA[rng.next() % 8] * 2.0
+        m.place(pluck(f, mut rng), 12.95 + 0.11 * j.to_f64() + rng.uniform(0.0, 0.05), -20.0 - 0.5 * j.to_f64(), rng.uniform(-0.9, 0.9))
+    }
+    master(mut m)
+    m
+}
+/// Fades the end, then raises the loudness; a soft clip keeps peaks under -1 dBFS.
+fn master(mut m: Mix) {
+    let n = m.l.len()
+    let fade = samples(0.8)
+    let peak: f64 = 0.000000001
+    for i in 0..n {
+        if i + fade >= n {
+            let k = (n - 1 - i).to_f64() / (fade - 1).to_f64()
+            m.l[i] = m.l[i] * k
+            m.r[i] = m.r[i] * k
+        }
+        peak = peak.max(m.l[i].abs()).max(m.r[i].abs())
+    }
+    let scale = db(-12.0) / peak
+    for i in 0..n {
+        m.l[i] = m.l[i] * scale
+        m.r[i] = m.r[i] * scale
+    }
+    let ceiling = db(-1.6)
+    let base = m.clone()
+    let gain = db(TARGET_LUFS - lufs(m))
+    for _ in 0..4 {
+        for i in 0..n {
+            m.l[i] = (base.l[i] * gain / ceiling).tanh() * ceiling
+            m.r[i] = (base.r[i] * gain / ceiling).tanh() * ceiling
+        }
+        gain *= db(TARGET_LUFS - lufs(m))
+    }
+}
+
+/// 16-bit stereo WAV file.
+pub fn wav(m: Mix) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let size: u32 = (m.l.len() * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(192000)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for i in 0..m.l.len() {
+        out.push_u16_le((m.l[i].clamp(-1.0, 1.0) * 32767.0).to_i16().to_u16())
+        out.push_u16_le((m.r[i].clamp(-1.0, 1.0) * 32767.0).to_i16().to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

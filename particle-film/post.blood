@@ -1,0 +1,130 @@
+//! From light to picture: two glows of different width, a tone curve, vignette, grain and fades.
+namespace particle_film
+
+/// Mean of `k` x `k` blocks.
+fn down(src: Vec<f32>, k: u64) -> Vec<f32> {
+    let w = W / k
+    let h = H / k
+    let out: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    let inv = 1.0 / (k * k).to_f32()
+    for y in 0..H {
+        for x in 0..W {
+            let s = (y * W + x) * 3
+            let o = ((y / k) * w + x / k) * 3
+            out[o] += src[s] * inv
+            out[o + 1] += src[s + 1] * inv
+            out[o + 2] += src[s + 2] * inv
+        }
+    }
+    out
+}
+
+/// Running-mean blur along rows, edges fade to black.
+fn blur_x(src: Vec<f32>, w: u64, h: u64, r: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    let inv = 1.0 / (2 * r + 1).to_f32()
+    for y in 0..h {
+        for ch in 0..3 {
+            let sum: f32 = 0.0
+            for x in 0..r { sum += src[(y * w + x) * 3 + ch] }
+            for x in 0..w {
+                if x + r < w { sum += src[(y * w + x + r) * 3 + ch] }
+                if x > r { sum -= src[(y * w + x - r - 1) * 3 + ch] }
+                out[(y * w + x) * 3 + ch] = sum * inv
+            }
+        }
+    }
+    out
+}
+
+fn blur_y(src: Vec<f32>, w: u64, h: u64, r: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+    let inv = 1.0 / (2 * r + 1).to_f32()
+    for x in 0..w {
+        for ch in 0..3 {
+            let sum: f32 = 0.0
+            for y in 0..r { sum += src[(y * w + x) * 3 + ch] }
+            for y in 0..h {
+                if y + r < h { sum += src[((y + r) * w + x) * 3 + ch] }
+                if y > r { sum -= src[((y - r - 1) * w + x) * 3 + ch] }
+                out[(y * w + x) * 3 + ch] = sum * inv
+            }
+        }
+    }
+    out
+}
+
+fn glow_level(src: Vec<f32>, k: u64, r: u64) -> Vec<f32> {
+    let w = W / k
+    let h = H / k
+    let a = down(src, k)
+    for _ in 0..3 {
+        a = blur_y(blur_x(a, w, h, r), w, h, r)
+    }
+    a
+}
+
+/// Bilinear read of a reduced image at a full-size pixel.
+@inline
+fn lookup(img: Vec<f32>, k: u64, x: f32, y: f32, ch: u64) -> f32 {
+    let w = W / k
+    let h = H / k
+    let fx = (x / k.to_f32() - 0.5).clamp(0.0, (w - 1).to_f32() - 0.001)
+    let fy = (y / k.to_f32() - 0.5).clamp(0.0, (h - 1).to_f32() - 0.001)
+    let ix = fx.floor()
+    let iy = fy.floor()
+    let tx = fx - ix
+    let ty = fy - iy
+    let o = (iy.to_u64() * w + ix.to_u64()) * 3 + ch
+    let top = img[o] * (1.0 - tx) + img[o + 3] * tx
+    let bot = img[o + w * 3] * (1.0 - tx) + img[o + w * 3 + 3] * tx
+    top * (1.0 - ty) + bot * ty
+}
+
+@inline
+fn hash(x: f32, y: f32) -> f32 {
+    let s = (x * 12.9898 + y * 78.233).sin() * 43758.5453
+    s - s.floor()
+}
+
+@inline
+fn curve(v: f32) -> f32 {
+    // Soft shoulder, then a display gamma of about 1.5 so faint haze stays dark.
+    let x = 1.0 - (0.0 - v.max(0.0) * 1.3).exp()
+    x.sqrt() * x.sqrt().sqrt() * 1.0
+}
+
+@inline
+fn byte_of(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Packs the exposed light of frame `g` into rgb24.
+pub fn develop(acc: Vec<f32>, g: u64, mut rgb: Vec<u8>) needs { std.tasks.Tasks } {
+    let near = glow_level(acc, 4, 2)
+    let far = glow_level(acc, 12, 3)
+    let t = g.to_f32() / FPS.to_f32()
+    let fade_in = smooth_in(t)
+    let seed = g.to_f32() * 1.37
+    std.tasks.par_for_chunks_mut(mut rgb, W * 3, { y, mut line =>
+        let fy = y.to_f32() + 0.5
+        for x in 0..W {
+            let fx = x.to_f32() + 0.5
+            let vx = (fx / W.to_f32() - 0.5) * 1.7
+            let vy = (fy / H.to_f32() - 0.5) * 1.15
+            let vig = 1.0 - 0.55 * (vx * vx + vy * vy)
+            let n = (hash(fx + seed, fy - seed) - 0.5) * 0.018
+            for ch in 0..3 {
+                let o = (y * W + x) * 3 + ch
+                let base = acc[o]
+                let lit = base + lookup(near, 4, fx, fy, ch) * 1.3 + lookup(far, 12, fx, fy, ch) * 0.9
+                // A deep blue-black ground instead of pure black.
+                let ground = if ch == 2 { 0.012 } else if ch == 1 { 0.006 } else { 0.004 }
+                line[x * 3 + ch] = byte_of((curve(lit * vig * fade_in) + ground + n) * fade_in)
+            }
+        }
+    })
+}
+
+fn smooth_in(t: f32) -> f32 {
+    let q = (t / 0.4).clamp(0.0, 1.0)
+    q * q * (3.0 - 2.0 * q)
+}

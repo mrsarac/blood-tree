@@ -1,0 +1,58 @@
+//! Command line: `frame N out.ppm`, `film` (raw rgb24 on stdout), `sound out.wav`.
+namespace particle_film
+
+fn load_font() -> Font needs { std.sys.Fs } fails { std.sys.IoError, text.font.Error } {
+    Font.from_bytes(std.sys.Fs.read("media/JetBrainsMono-Bold.ttf")?)?
+}
+
+fn ppm(rgb: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(rgb.len() + 20)
+    out.push_str("P6\n$W $H\n255\n")
+    out.push_bytes(rgb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+const USAGE: str = "usage: particle-film COMMAND\n  frame N OUT.ppm   render frame N (0-449)\n  sound OUT.wav     write the sound track\n  film              write every frame to stdout as 1920x1080 rgb24\n"
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, text.font.Error, std.Malformed, std.Overflow } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
+    if verb == "frame" && args.len() == 3 {
+        let g = std.num.min(std.num.parse_u64(args[1])?, TOTAL_FRAMES - 1)
+        let cl = Cloud.new(load_font()?)
+        let acc: Vec<f32> = Vec.filled(W * H * 3, 0.0)
+        let rgb: Vec<u8> = Vec.filled(W * H * 3, 0)
+        expose(cl, mut acc, g.to_f32() / FPS.to_f32())
+        develop(acc, g, mut rgb)
+        std.sys.Fs.write(args[2], ppm(rgb))?
+    } else if verb == "sound" && args.len() == 2 {
+        let m = soundtrack()
+        std.sys.Fs.write(args[1], wav(m))?
+        std.sys.Stdio.eprintln("wrote ${args[1]}  ${std.text.fmt_f64_fixed(lufs(m), 1)} LUFS")
+    } else if verb == "film" {
+        let cl = Cloud.new(load_font()?)
+        let acc: Vec<f32> = Vec.filled(W * H * 3, 0.0)
+        let rgb: Vec<u8> = Vec.filled(W * H * 3, 0)
+        for g in 0..TOTAL_FRAMES {
+            expose(cl, mut acc, g.to_f32() / FPS.to_f32())
+            develop(acc, g, mut rgb)
+            std.sys.Stdio.write_out(rgb)?
+        }
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("cannot use $path: $kind"); 1 }
+            text.font.Error { kind, at } => { std.sys.Stdio.eprintln("bad font file at byte $at"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("the frame must be a number"); 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("the frame number is too large"); 2 }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+//! Glyph outlines from a TrueType file, filled by signed area.
+namespace particle_film
+
+@derive(Copy)
+struct Edge { a: P, b: P }
+
+struct Glyph { edges: Vec<Edge>, lo: P, hi: P }
+
+/// Outlines in em units, y down, by code point.
+pub struct Font { glyphs: Map<u32, Glyph> }
+
+/// Collects an outline as straight edges.
+struct Pen { edges: Vec<Edge>, start: P, at: P, k: f32 }
+
+fn Pen.to(mut p: Pen, x: f32, y: f32) {
+    let next = P { x: x, y: y }
+    p.edges.push(Edge { a: p.at, b: next })
+    p.at = next
+}
+
+const CURVE_STEPS: u64 = 10
+
+impl text.font.OutlineSink for Pen {
+    fn move_to(mut sink: Self, x: f32, y: f32) {
+        sink.at = P { x: x * sink.k, y: 0.0 - y * sink.k }
+        sink.start = sink.at
+    }
+    fn line_to(mut sink: Self, x: f32, y: f32) { sink.to(x * sink.k, 0.0 - y * sink.k) }
+    fn quad_to(mut sink: Self, cx: f32, cy: f32, x: f32, y: f32) {
+        let a = sink.at
+        let c = P { x: cx * sink.k, y: 0.0 - cy * sink.k }
+        let e = P { x: x * sink.k, y: 0.0 - y * sink.k }
+        for i in 1..=CURVE_STEPS {
+            let t = i.to_f32() / CURVE_STEPS.to_f32()
+            let u = 1.0 - t
+            sink.to(u * u * a.x + 2.0 * u * t * c.x + t * t * e.x, u * u * a.y + 2.0 * u * t * c.y + t * t * e.y)
+        }
+    }
+    fn cubic_to(mut sink: Self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        // JetBrains Mono is TrueType: it has no cubic curves.
+        let _ = (c1x, c1y, c2x, c2y)
+        sink.line_to(x, y)
+    }
+    fn close(mut sink: Self) {
+        let s = sink.start
+        sink.to(s.x, s.y)
+    }
+}
+
+/// Reads printable ASCII and the few other characters the film uses.
+pub fn Font.from_bytes(bytes: [u8]) -> Font fails { text.font.Error } {
+    let face = text.font.Face.from_bytes(bytes)?
+    let k = 1.0 / face.metrics().units_per_em.to_f32()
+    let wanted: Vec<u32> = codepoints("›…→—✓·")
+    for c in 33..127 { wanted.push(c.to_u32()) }
+    let scratch = text.font.Scratch.new()
+    let glyphs: Map<u32, Glyph> = Map.new()
+    for cp in wanted {
+        let .Some(id) = face.glyph_id(cp) else { continue }
+        let zero = P { x: 0.0, y: 0.0 }
+        let pen = Pen { edges: [], start: zero, at: zero, k: k }
+        face.outline_into(id, mut scratch, mut pen)?
+        let lo = P { x: 9.0, y: 9.0 }
+        let hi = P { x: -9.0, y: -9.0 }
+        for e in pen.edges {
+            lo = P { x: lo.x.min(e.a.x), y: lo.y.min(e.a.y) }
+            hi = P { x: hi.x.max(e.a.x), y: hi.y.max(e.a.y) }
+        }
+        glyphs.insert(cp, Glyph { edges: pen.edges, lo: lo, hi: hi })
+    }
+    Font { glyphs: glyphs }
+}
+
+/// Adds the signed area to the right of one edge to `acc`, `w` cells per row.
+fn add_edge(mut acc: Vec<f32>, w: u64, h: u64, e: Edge) {
+    if e.a.y == e.b.y { return }
+    let down = e.a.y < e.b.y
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let p0 = if down { e.a } else { e.b }
+    let p1 = if down { e.b } else { e.a }
+    let slope = (p1.x - p0.x) / (p1.y - p0.y)
+    let x = p0.x
+    for y in p0.y.to_u64()..std.num.min(h, p1.y.ceil().to_u64()) {
+        let fy = y.to_f32()
+        let dy = (fy + 1.0).min(p1.y) - fy.max(p0.y)
+        let xn = x + slope * dy
+        let d = dy * dir
+        let xa = x.min(xn).max(0.0)
+        let xb = x.max(xn).max(0.0)
+        let fa = xa.floor()
+        let ia = fa.to_u64()
+        let ib = xb.ceil().to_u64()
+        let at = y * w + ia
+        if ib <= ia + 1 {
+            let m = 0.5 * (xa + xb) - fa
+            acc[at] += d - d * m
+            acc[at + 1] += d * m
+        } else {
+            let s = 1.0 / (xb - xa)
+            let ra = xa - fa
+            let a0 = 0.5 * s * (1.0 - ra) * (1.0 - ra)
+            let rb = xb - xb.ceil() + 1.0
+            let am = 0.5 * s * rb * rb
+            acc[at] += d * a0
+            if ib == ia + 2 {
+                acc[at + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - ra)
+                acc[at + 1] += d * (a1 - a0)
+                for i in (ia + 2)..(ib - 1) { acc[y * w + i] += d * s }
+                let a2 = a1 + (ib - ia - 3).to_f32() * s
+                acc[y * w + ib - 1] += d * (1.0 - a2 - am)
+            }
+            acc[y * w + ib] += d * am
+        }
+        x = xn
+    }
+}
+
+fn draw_glyph(mut c: Canvas, g: Glyph, x: f32, y: f32, size: f32, ink: Ink) {
+    let left = (x + g.lo.x * size).floor() - 1.0
+    let top = (y + g.lo.y * size).floor() - 1.0
+    let w = ((g.hi.x - g.lo.x) * size).ceil().to_u64() + 5
+    let h = ((g.hi.y - g.lo.y) * size).ceil().to_u64() + 4
+    if left + w.to_f32() < 0.0 || top + h.to_f32() < 0.0 { return }
+    if left >= c.w.to_f32() || top >= c.h.to_f32() { return }
+    let acc: Vec<f32> = Vec.filled(w * h, 0.0)
+    let ox = x - left
+    let oy = y - top
+    for e in g.edges {
+        let a = P { x: e.a.x * size + ox, y: e.a.y * size + oy }
+        let b = P { x: e.b.x * size + ox, y: e.b.y * size + oy }
+        add_edge(mut acc, w, h, Edge { a: a, b: b })
+    }
+    let cw: i64 = c.w.to_i64()
+    let ch: i64 = c.h.to_i64()
+    for row in 0..h {
+        let py: i64 = top.to_i64() + row.to_i64()
+        if py < 0 || py >= ch { continue }
+        let sum: f32 = 0.0
+        for col in 0..w {
+            sum += acc[row * w + col]
+            let a = sum.abs().min(1.0)
+            let px: i64 = left.to_i64() + col.to_i64()
+            if a < 0.002 || px < 0 || px >= cw { continue }
+            let i = (py * cw + px).to_u64()
+            c.r[i] = mix_u8(c.r[i], ink.r, a)
+            c.g[i] = mix_u8(c.g[i], ink.g, a)
+        }
+    }
+}
+
+/// Monospaced text with its baseline starting at `x`, `y`.
+pub fn Canvas.text(mut c: Canvas, font: Font, s: str, x: f32, y: f32, size: f32, ink: Ink) {
+    let k = c.scale
+    let pen = x * k
+    for cp in codepoints(s) {
+        if font.glyphs.get_view(cp) is .Some(g) { draw_glyph(mut c, g, pen, y * k, size * k, ink) }
+        pen += size * MONO_ADV * k
+    }
+}

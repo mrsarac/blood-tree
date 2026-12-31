@@ -1,0 +1,248 @@
+//! "Written in code": 60,000 points of light follow one stateless rule, position = f(id, time).
+//! A trefoil thread is written, unravels into a swirling orb, gathers into two words and breaks.
+//! Every frame is rebuilt from scratch, so any frame can be rendered alone and in any order.
+namespace particle_film
+
+pub const N: u64 = 60000
+const TRAIL: u64 = 6
+const TRAIL_DT: f32 = 0.0125
+const FOCAL: f32 = 1400.0
+const TAU: f32 = 6.2831853
+const GOLDEN: f32 = 2.39996323
+
+@derive(Copy)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@derive(Copy)
+struct Rgb { r: f32, g: f32, b: f32 }
+
+/// What every point owns for the whole film. Nothing here changes from frame to frame.
+pub struct Cloud {
+    pub h1: Vec<f32>
+    pub h2: Vec<f32>
+    pub h3: Vec<f32>
+    pub h4: Vec<f32>
+    /// Rest position on the thread.
+    pub knot: Vec<V3>
+    /// Direction on the orb.
+    pub orb: Vec<V3>
+    /// Spot inside a letter.
+    pub word: Vec<V3>
+    /// Detours taken while moving, and the direction of the final break.
+    pub off_a: Vec<V3>
+    pub off_b: Vec<V3>
+    pub blast: Vec<V3>
+}
+
+fn sdir(a: f32, b: f32) -> V3 {
+    let z = 2.0 * a - 1.0
+    let r = (1.0 - z * z).max(0.0).sqrt()
+    let (s, c) = (TAU * b).sin_cos()
+    V3 { x: r * c, y: r * s, z: z }
+}
+
+@inline
+fn smooth(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline
+fn mixv(a: V3, b: V3, t: f32) -> V3 { V3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+
+@inline
+fn mixc(a: Rgb, b: Rgb, t: f32) -> Rgb { Rgb { r: mixf(a.r, b.r, t), g: mixf(a.g, b.g, t), b: mixf(a.b, b.b, t) } }
+
+/// A trefoil, 0..1 once around, about 450 units across.
+fn trefoil(u: f32) -> V3 {
+    let a = TAU * u
+    V3 { x: (a.sin() + 2.0 * (2.0 * a).sin()) * 185.0, y: (a.cos() - 2.0 * (2.0 * a).cos()) * 185.0, z: 0.0 - (3.0 * a).sin() * 185.0 }
+}
+
+/// Spots covered by the words, centred on the screen. y points down.
+fn word_spots(font: Font) -> Vec<V3> {
+    let c = Canvas.new(W, H, 1.0)
+    c.text(font, "written", 960.0 - 7.0 * 0.5 * 0.6 * 250.0, 500.0, 250.0, gray(255.0))
+    c.text(font, "in code", 960.0 - 7.0 * 0.5 * 0.6 * 250.0, 790.0, 250.0, gray(255.0))
+    let out: Vec<V3> = []
+    for y in 0..H {
+        for x in 0..W {
+            if c.r[y * W + x] > 120 { out.push(V3 { x: x.to_f32() - 960.0, y: y.to_f32() - 540.0, z: 0.0 }) }
+        }
+    }
+    out
+}
+
+pub fn Cloud.new(font: Font) -> Cloud {
+    let spots = word_spots(font)
+    let m = spots.len()
+    let cl = Cloud { h1: [], h2: [], h3: [], h4: [], knot: [], orb: [], word: [], off_a: [], off_b: [], blast: [] }
+    for i in 0..N {
+        let k = i.to_u32()
+        let u = (i.to_f32() + 0.5) / N.to_f32()
+        cl.h1.push(rnd(k, 1))
+        cl.h2.push(rnd(k, 2))
+        cl.h3.push(rnd(k, 3))
+        cl.h4.push(rnd(k, 4))
+        let tube = 11.0
+        let t0 = trefoil(u)
+        cl.knot.push(V3 {
+            x: t0.x + (rnd(k, 5) + rnd(k, 6) - 1.0) * tube
+            y: t0.y + (rnd(k, 7) + rnd(k, 8) - 1.0) * tube
+            z: t0.z + (rnd(k, 9) + rnd(k, 10) - 1.0) * tube
+        })
+        // Fibonacci directions fill the orb evenly; the radius is set while moving.
+        // The orb is a globe of threads: even points ride one of 36 meridians, odd points one of 18 parallels.
+        let zf: f32 = if i % 2 == 0 { 2.0 * rnd(k, 20) - 1.0 } else { 2.0 * ((((i / 2) % 18).to_f32() + 0.5) / 18.0) - 1.0 }
+        let af: f32 = if i % 2 == 0 { (((i / 2) % 36).to_f32() + (rnd(k, 21) - 0.5) * 0.02) / 36.0 * TAU } else { rnd(k, 22) * TAU }
+        let rf = (1.0 - zf * zf).sqrt()
+        let (sf, cf) = af.sin_cos()
+        cl.orb.push(V3 { x: rf * cf, y: rf * sf * 0.72, z: zf })
+        let spot = spots[((k.wrapping_mul(2654435761) >> 3) % m.to_u32()).to_u64()]
+        cl.word.push(V3 { x: spot.x + rnd(k, 11) - 0.5, y: spot.y + rnd(k, 12) - 0.5, z: (rnd(k, 13) - 0.5) * 10.0 })
+        cl.off_a.push(sdir(rnd(k, 14), rnd(k, 15)))
+        cl.off_b.push(sdir(rnd(k, 16), rnd(k, 17)))
+        cl.blast.push(sdir(rnd(k, 18), rnd(k, 19)))
+    }
+    cl
+}
+
+/// Where the camera is at time `t`: it orbits the thread, then settles square on the words.
+@derive(Copy)
+struct Cam { yaw: f32, pitch: f32, dist: f32 }
+
+fn camera(t: f32) -> Cam {
+    let q = (t / 11.0).clamp(0.0, 1.0)
+    let r = 1.0 - q
+    let push = smooth((t - 12.6) / 2.4)
+    Cam { yaw: 2.6 * r * r, pitch: 0.5 * r * r, dist: 1400.0 + 500.0 * r * r + 150.0 * push }
+}
+
+/// How far the thread has been written, 0..1 and a little more.
+fn head(t: f32) -> f32 { smooth(t / 4.5) * 1.03 }
+
+fn position(cl: Cloud, i: u64, t: f32) -> V3 {
+    let h1 = cl.h1[i]
+    let h2 = cl.h2[i]
+    let h3 = cl.h3[i]
+    let wob = (t * 2.2 + h3 * 40.0).sin() * 5.0
+    let k = cl.knot[i]
+    let thread = V3 { x: k.x + wob, y: k.y, z: k.z - wob }
+
+    // The thread comes apart and spreads over a slowly turning orb.
+    let w2 = smooth((t - 4.1 - 1.2 * h1) / 2.7)
+    let rad = 470.0 + 8.0 * h2
+    let spin = 0.45 * t + 0.0016 * rad
+    let (ss, sc) = spin.sin_cos()
+    let d = cl.orb[i]
+    let orb = V3 { x: (d.x * sc + d.z * ss) * rad, y: d.y * rad, z: (0.0 - d.x * ss + d.z * sc) * rad }
+    let da = cl.off_a[i]
+    let arc = (w2 * 3.14159265).sin() * 120.0
+    let a = mixv(thread, orb, w2)
+    let p1 = V3 { x: a.x + da.x * arc, y: a.y + da.y * arc, z: a.z + da.z * arc }
+
+    // The orb falls into the letters.
+    let w3 = smooth((t - 8.5 - 1.7 * h2) / 2.3)
+    let wd = cl.word[i]
+    let shimmer = (t * 5.0 + h1 * 30.0).sin() * 1.4
+    let db = cl.off_b[i]
+    let arc2 = (w3 * 3.14159265).sin() * 70.0
+    let b = mixv(p1, V3 { x: wd.x + shimmer, y: wd.y, z: wd.z }, w3)
+    let p2 = V3 { x: b.x + db.x * arc2, y: b.y + db.y * arc2, z: b.z + db.z * arc2 }
+
+    // And the words break apart.
+    let tb = (t - 12.8).max(0.0)
+    let bl = cl.blast[i]
+    let run = (220.0 + 560.0 * h3) * (1.0 - (0.0 - 1.6 * tb).exp())
+    V3 { x: p2.x + bl.x * run, y: p2.y + bl.y * run, z: p2.z + bl.z * run }
+}
+
+fn tint(cl: Cloud, i: u64, t: f32) -> Rgb {
+    let u = (i.to_f32() + 0.5) / N.to_f32()
+    // Along the thread: cyan, violet, magenta, back to cyan.
+    let a = (u * TAU * 1.0).sin() * 0.5 + 0.5
+    let thread = mixc(Rgb { r: 0.16, g: 0.78, b: 1.0 }, Rgb { r: 0.78, g: 0.30, b: 1.0 }, a)
+    let orb = mixc(Rgb { r: 1.0, g: 0.30, b: 0.52 }, Rgb { r: 1.0, g: 0.72, b: 0.22 }, cl.h4[i])
+    let word = mixc(Rgb { r: 1.0, g: 0.86, b: 0.62 }, Rgb { r: 1.0, g: 0.95, b: 0.86 }, cl.h4[i])
+    let w2 = smooth((t - 4.1 - 1.2 * cl.h1[i]) / 2.7)
+    let w3 = smooth((t - 8.5 - 1.7 * cl.h2[i]) / 2.3)
+    let tb = ((t - 12.8) / 1.6).clamp(0.0, 1.0)
+    let c = mixc(mixc(thread, orb, w2), word, w3)
+    mixc(c, Rgb { r: 0.35, g: 0.6, b: 1.0 }, tb * 0.7 * cl.h4[i])
+}
+
+/// Brightness of a point: the written part is a comet, the end fades out.
+fn glow(cl: Cloud, i: u64, t: f32) -> f32 {
+    let u = (i.to_f32() + 0.5) / N.to_f32()
+    let hd = head(t)
+    let shown = smooth((hd - u) * 60.0)
+    let comet = 1.0 + 9.0 * (0.0 - (hd - u).max(0.0) * 55.0).exp() * (1.0 - smooth((t - 4.0) / 0.6))
+    let w3 = smooth((t - 8.5 - 1.7 * cl.h2[i]) / 2.3)
+    let tb = ((t - 12.8) / 2.0).clamp(0.0, 1.0)
+    let fade = 1.0 - smooth((t - 14.4) / 0.6)
+    let w2 = smooth((t - 4.1 - 1.2 * cl.h1[i]) / 2.7)
+    let orb = 1.0 + 1.3 * w2 * (1.0 - w3)
+    shown * comet * orb * (0.8 + 0.6 * w3) * (1.0 + 0.9 * tb) * fade
+}
+
+pub struct Frame { pub acc: Vec<f32> }
+
+/// Adds light to the four pixels around a sub-pixel position.
+@inline
+fn splat(mut acc: Vec<f32>, x: f32, y: f32, c: Rgb, a: f32) {
+    let fx = x - 0.5
+    let fy = y - 0.5
+    if fx < 0.0 || fy < 0.0 || fx >= (W - 1).to_f32() || fy >= (H - 1).to_f32() { return }
+    let ix = fx.floor()
+    let iy = fy.floor()
+    let tx = fx - ix
+    let ty = fy - iy
+    let o = (iy.to_u64() * W + ix.to_u64()) * 3
+    let o2 = o + W * 3
+    let w00 = (1.0 - tx) * (1.0 - ty) * a
+    let w10 = tx * (1.0 - ty) * a
+    let w01 = (1.0 - tx) * ty * a
+    let w11 = tx * ty * a
+    acc[o] += c.r * w00
+    acc[o + 1] += c.g * w00
+    acc[o + 2] += c.b * w00
+    acc[o + 3] += c.r * w10
+    acc[o + 4] += c.g * w10
+    acc[o + 5] += c.b * w10
+    acc[o2] += c.r * w01
+    acc[o2 + 1] += c.g * w01
+    acc[o2 + 2] += c.b * w01
+    acc[o2 + 3] += c.r * w11
+    acc[o2 + 4] += c.g * w11
+    acc[o2 + 5] += c.b * w11
+}
+
+/// Light collected for the frame at time `t`, before any glow or tone curve.
+pub fn expose(cl: Cloud, mut acc: Vec<f32>, t: f32) {
+    for i in 0..acc.len() { acc[i] = 0.0 }
+    for i in 0..N {
+        let c = tint(cl, i, t)
+        let g0 = glow(cl, i, t)
+        if g0 < 0.002 { continue }
+        for s in 0..TRAIL {
+            let ts = t - s.to_f32() * TRAIL_DT
+            let cam = camera(ts)
+            let p = position(cl, i, ts)
+            let (sy, cy) = cam.yaw.sin_cos()
+            let (sp, cp) = cam.pitch.sin_cos()
+            let x1 = p.x * cy + p.z * sy
+            let z1 = 0.0 - p.x * sy + p.z * cy
+            let y2 = p.y * cp - z1 * sp
+            let z2 = p.y * sp + z1 * cp
+            let zz = z2 + cam.dist
+            if zz < 80.0 { continue }
+            let k = FOCAL / zz
+            // Closer points are brighter; older trail samples are dimmer.
+            let a = 0.11 * g0 * k.min(2.2) * (1.0 - s.to_f32() / TRAIL.to_f32()) * 0.9
+            splat(mut acc, 960.0 + x1 * k, 540.0 + y2 * k, c, a)
+        }
+    }
+}
